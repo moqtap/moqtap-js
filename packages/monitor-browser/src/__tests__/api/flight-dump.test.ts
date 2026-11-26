@@ -137,7 +137,7 @@ describe("a worker's flight dump", () => {
     // The page's own buffer: what `session.ts` appends a frames part into.
     const page = new FrameBuffer({ maxPendingBytes: 8 * upload.byteThreshold })
     for (const p of parts) {
-      expect(page.append(new Uint8Array(p.frames, 0, p.byteLength), p.n)).toBe(true)
+      expect(page.append(new Uint8Array(p.frames, 0, p.byteLength), p.n, p.cs)).toBe(true)
       page.takeFrames()
     }
     const dump = records(parts).filter((r): r is FlightRecord => r.t === 'flight')

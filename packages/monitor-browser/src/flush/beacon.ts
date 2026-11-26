@@ -39,6 +39,7 @@
 
 /** Which mechanism took the body, or `false` if nothing did. */
 import { MQ5001 } from '../codes.js'
+import { drainBody } from './drain.js'
 
 export type TailOutcome = 'beacon' | 'keepalive' | false
 
@@ -152,7 +153,7 @@ function tryKeepalive(
     // all, and an unattended rejection surfaces as an unhandled rejection inside
     // somebody else's application.
     void Promise.resolve(pending).then(
-      () => undefined,
+      (res) => drainBody(res, opts?.onInternalError),
       (err: unknown) => opts?.onInternalError?.(err),
     )
     return true

@@ -3,6 +3,7 @@ import { BEACON_MAX_BYTES, UPLOAD_CONTENT_TYPE, uploadUrl } from './beacon.js'
 import { ClockSync } from './clock-sync.js'
 import { deadlineSignal, sleepUntil } from './deadline.js'
 import { DIRECTIVE_HEADER, parseDirective } from './directive.js'
+import { drainBody } from './drain.js'
 import type { Chunk } from './idb.js'
 
 /**
@@ -13,7 +14,7 @@ import type { Chunk } from './idb.js'
  * 60 s, so batch granularity paces congestion without streaming.
  *
  * Also runs the four-timestamp clock exchange: this is the only place that
- * reads a response, which `sendBeacon` cannot.
+ * reads a response's headers, which `sendBeacon` cannot.
  */
 
 /** The header carrying the edge's receive time (`t2`), in wall milliseconds. */
@@ -181,6 +182,7 @@ export class Uploader {
       const t1 = this._clock.now()
       const deadline = deadlineSignal(this._timeoutMs, signal)
       let res: Response
+      let t4: number
       try {
         // Credentials in the URL and a safelisted type, so the request needs
         // no CORS preflight; see `uploadUrl`. Gzip is declared by the body's
@@ -193,6 +195,9 @@ export class Uploader {
           ...(keepalive && c.bytes.byteLength <= BEACON_MAX_BYTES ? { keepalive: true } : {}),
           ...(deadline.signal !== undefined ? { signal: deadline.signal } : {}),
         })
+        t4 = this._clock.now()
+        // On every status, under the same deadline: see `drainBody`.
+        await drainBody(res, this._onError)
       } catch (err) {
         // Network failure, CORS refusal, timeout, abort. Transient by
         // assumption — a timed-out request must not be terminal, or the chunk
@@ -205,7 +210,6 @@ export class Uploader {
         // a leaked timer per upload would just move the interference.
         deadline.clear()
       }
-      const t4 = this._clock.now()
       lastStatus = res.status
       const serverWallMs = this._note(res, t1, t4, epoch)
       if (res.ok) {
@@ -297,6 +301,7 @@ export class Uploader {
         ...(deadline.signal !== undefined ? { signal: deadline.signal } : {}),
       })
       const t4 = this._clock.now()
+      await drainBody(res, this._onError)
       this._note(res, t1, t4, epoch)
       const timing = res.ok ? this._directive(res)?.timing : undefined
       if (timing !== undefined) this._onTiming?.(timing)

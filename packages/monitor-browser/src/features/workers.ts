@@ -12,6 +12,7 @@ import type { LinkOwner, LinksHost, WorkerLinks, WorkersFeature } from '../api/f
 import {
   type CallMessage,
   CONN_SPACE,
+  type ConnNote,
   envelope,
   type ForwardMessage,
   HEARTBEAT_MS,
@@ -317,14 +318,20 @@ class Links implements WorkerLinks {
     const runs = m.runs
     if (closed.length > 0 || frames || runs !== undefined) owner.ensureSetup()
     for (const r of closed) owner.json(r)
-    let gone: ConnectionState[] = []
+    // Closed since the last forward, some never shown in `conns`.
+    let brief = m.closed ?? []
+    let gone: number[] = []
     if (!link.terminated) {
       const before = link.conns
       // A connection the page closed for a worker it counted gone stays closed.
       link.conns = m.conns.filter((s) => !link.closed.has(s.conn.id))
       const open = new Set(link.conns.map((s) => s.conn.id))
-      gone = before.filter((s) => !open.has(s.conn.id)).map((s) => s.conn)
-      owner.noteConns(link.conns, [])
+      gone = before.filter((s) => !open.has(s.conn.id)).map((s) => s.conn.c)
+      owner.noteConns([...link.conns.map(noteOf), ...brief], [])
+    } else {
+      // A dead worker's last frames can name connections the page never listed.
+      brief = [...m.conns.filter((s) => !link.closed.has(s.conn.id)).map(noteOf), ...brief]
+      owner.noteConns(brief, [])
     }
     if (m.ready && !link.ready) {
       link.ready = true
@@ -333,12 +340,12 @@ class Links implements WorkerLinks {
     if (runs !== undefined) owner.absorbRuns(runs)
     if (m.parts !== undefined && frames) {
       for (const part of m.parts) {
-        owner.append(new Uint8Array(part.frames, 0, part.byteLength), part.n)
+        owner.append(new Uint8Array(part.frames, 0, part.byteLength), part.n, part.cs)
       }
     }
     // Closed once its last records are in: a seal on the way must still list it.
-    if (gone.length > 0) {
-      owner.noteConns([], gone)
+    if (gone.length > 0 || brief.length > 0) {
+      owner.noteConns([], [...gone, ...brief.map((k) => k.c)])
       owner.connClosed()
     }
     if (m.brk === true) owner.clockBreak()
@@ -375,11 +382,11 @@ class Links implements WorkerLinks {
   private _closeForwarded(link: Link, cause: 'worker-gone' | 'page-end' | 'stopped'): void {
     const owner = this._owner
     const atUs = owner.nowUs()
-    const gone: ConnectionState[] = []
+    const gone: number[] = []
     for (const s of link.conns) {
       if (s.conn.state === 'closed') continue
       link.closed.add(s.conn.id)
-      gone.push(s.conn)
+      gone.push(s.conn.c)
       // Recording stopped with the transport open: its end is not known.
       if (cause === 'stopped') continue
       owner.json({
@@ -438,6 +445,12 @@ class Links implements WorkerLinks {
     this._timer = this._host.timer(run, HEARTBEAT_MS)
   }
 }
+
+const noteOf = (s: ConnectionSnapshot): ConnNote => ({
+  c: s.conn.c,
+  draft: s.conn.draft,
+  relay: s.relay,
+})
 
 export const workers: WorkersFeature = {
   feature: 'workers',

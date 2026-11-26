@@ -243,10 +243,10 @@ nothing else. Pick the entry that matches your player:
 
 | Import                                 | Drafts | Features  | Gzipped      |
 | -------------------------------------- | ------ | --------- | ------------ |
-| `@moqtap/monitor-browser`              | all    | all       | 84.3 KB      |
-| `@moqtap/monitor-browser/draftNN`      | one    | all       | 61.3–65.4 KB |
-| `@moqtap/monitor-browser/draftNN/thin` | one    | none      | 49.2–53.2 KB |
-| `compose({ features: [workers] })`     | none   | `workers` | 25.2 KB      |
+| `@moqtap/monitor-browser`              | all    | all       | 90.1 KB      |
+| `@moqtap/monitor-browser/draftNN`      | one    | all       | 67.1–71.2 KB |
+| `@moqtap/monitor-browser/draftNN/thin` | one    | none      | 54.4–58.5 KB |
+| `compose({ features: [workers] })`     | none   | `workers` | 29.3 KB      |
 
 ```typescript
 import { init } from '@moqtap/monitor-browser/draft14'
@@ -366,8 +366,8 @@ once, with everything measured up to that point. A worker linked over a
 A worker that never answers is reported as an unlinked worker for that link,
 and the rest of the session is unaffected. On the worker side, `vitals.linked`
 resolves `false` after `limits.linkTimeoutMs` (5 s) and the probe stays inert.
-Update the page and worker bundles together: a page links only a worker of
-its own release.
+Update the page and worker bundles together: a page and a worker from
+different releases may not link.
 
 ### Worker entry points
 
@@ -376,9 +376,9 @@ storage and session:
 
 | Import                                        | Drafts | Flight recorder | Gzipped      |
 | --------------------------------------------- | ------ | --------------- | ------------ |
-| `@moqtap/monitor-browser/worker`              | all    | yes             | 59.4 KB      |
-| `@moqtap/monitor-browser/draftNN/worker`      | one    | yes             | 36.7–40.8 KB |
-| `@moqtap/monitor-browser/draftNN/thin/worker` | one    | no              | 32.3–36.4 KB |
+| `@moqtap/monitor-browser/worker`              | all    | yes             | 62.5 KB      |
+| `@moqtap/monitor-browser/draftNN/worker`      | one    | yes             | 39.7–43.8 KB |
+| `@moqtap/monitor-browser/draftNN/thin/worker` | one    | no              | 35.2–39.3 KB |
 
 When every connection lives in the worker, pair one of these with a page that
 imports no draft, as in [Compose your own](#compose-your-own). Like every

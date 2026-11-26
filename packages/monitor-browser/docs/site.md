@@ -1,7 +1,7 @@
 ---
 title: "@moqtap/monitor-browser"
 description: Measure MoQT delivery health from real viewers' browsers. Per-track stalls, gaps, cadence and control latency, with no change to your player code.
-version: 0.13.0
+version: 0.14.0
 ---
 
 **Measure MoQT delivery health from real viewers' browsers.**
@@ -581,13 +581,13 @@ and `gzip -9` (`bun run size` in the package):
 
 | What the browser downloads | gzipped |
 |---|---:|
-| `@moqtap/monitor-browser`: every draft, every feature | 84.3 KB |
-| `@moqtap/monitor-browser/draftNN`: one draft, every feature | 61.3–65.4 KB |
-| `@moqtap/monitor-browser/draftNN/thin`: one draft, no optional feature | 49.2–53.2 KB |
-| `compose({ features: [workers] })`: a page whose connections are in a worker | 25.2 KB |
-| `@moqtap/monitor-browser/worker`: every draft, in a worker | 59.4 KB |
-| `@moqtap/monitor-browser/draftNN/worker`: one draft, in a worker | 36.7–40.8 KB |
-| `@moqtap/monitor-browser/draftNN/thin/worker`: one draft, no flight recorder | 32.3–36.4 KB |
+| `@moqtap/monitor-browser`: every draft, every feature | 90.1 KB |
+| `@moqtap/monitor-browser/draftNN`: one draft, every feature | 67.1–71.2 KB |
+| `@moqtap/monitor-browser/draftNN/thin`: one draft, no optional feature | 54.4–58.5 KB |
+| `compose({ features: [workers] })`: a page whose connections are in a worker | 29.3 KB |
+| `@moqtap/monitor-browser/worker`: every draft, in a worker | 62.5 KB |
+| `@moqtap/monitor-browser/draftNN/worker`: one draft, in a worker | 39.7–43.8 KB |
+| `@moqtap/monitor-browser/draftNN/thin/worker`: one draft, no flight recorder | 35.2–39.3 KB |
 
 The optional features are:
 
@@ -745,6 +745,21 @@ console names the directive. Add the endpoint's origin to `connect-src`, as in
 - `403`: the key is disabled, or your page's origin isn't on the key's allowed origins.
 
 Uploads answered `202` are accepted, and the session appears in Insight within a minute or two.
+
+### Uploads stop while the page is in the background
+
+While the page is hidden, the collector sends its uploads as `keepalive` requests, so they can
+complete after the page closes. Chrome and other Chromium-based browsers let a page have at
+most 64 KiB of `keepalive` request bodies in flight. A request's share comes back only once the
+page has read its response body to the end. If your own code, or a library on the page, sends
+`fetch(url, { keepalive: true })` and never reads the response body, that allowance runs out.
+From then on, every `keepalive` request on the page fails at once with
+`TypeError: Failed to fetch`, the collector's uploads included. In Insight, sessions from
+background tabs then have gaps.
+
+To check, hide the tab and look in the Network panel for uploads that fail without a status. To
+fix it, read every `keepalive` response to the end, for example with
+`await response.arrayBuffer()`, or send those requests without `keepalive`.
 
 ## Requirements
 

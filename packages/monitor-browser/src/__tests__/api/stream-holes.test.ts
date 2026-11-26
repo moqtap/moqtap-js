@@ -214,7 +214,14 @@ function fakeWorker(): {
       port?.postMessage(
         envelope({
           t: 'fwd',
-          parts: [{ frames: frames.buffer, byteLength: frames.byteLength, n: names.length }],
+          parts: [
+            {
+              frames: frames.buffer,
+              byteLength: frames.byteLength,
+              n: names.length,
+              cs: names.map(() => -1),
+            },
+          ],
           n: names.length,
           dropped: 0,
           ready: true,

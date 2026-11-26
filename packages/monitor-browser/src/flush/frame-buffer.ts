@@ -32,7 +32,7 @@ export interface FrameBufferOptions {
   readonly onInternalError?: (err: unknown) => void
   /** Numbers each record. Absent in a worker's probe, whose page numbers them. */
   readonly rseq?: () => number
-  /** A `run` or `mark` record left the buffer. */
+  /** A record naming tracks or connections left the buffer. */
   readonly onRelease?: (refs: RecordRefs) => void
 }
 
@@ -50,8 +50,12 @@ export class FrameBuffer implements RecordSink {
   private _takes = 0
   /** The rseq of each buffered record, in order. */
   private _rseqs: number[] = []
-  /** The tracks and connections each buffered `run` or `mark` names; `null` for any other record. */
+  /** The tracks and connections each buffered record names; `null` for one naming none. */
   private _refs: (RecordRefs | null)[] = []
+  /** How many buffered records name each connection. */
+  private readonly _conns = new Map<number, number>()
+  /** In a worker's probe: the connection each buffered JSON record names, or -1. */
+  private _cs: number[] = []
 
   constructor(opts: FrameBufferOptions = {}) {
     const cap = opts.maxPendingBytes ?? DEFAULT_MAX_PENDING
@@ -94,13 +98,16 @@ export class FrameBuffer implements RecordSink {
       return
     }
     this._skipRaw = false
+    const c = connOf(r)
+    if (c >= 0 && this._rseq !== undefined) this.beforeConn(c)
     try {
-      if (this._rseq === undefined) this._writer.json(r)
-      else {
+      if (this._rseq === undefined) {
+        this._writer.json(r)
+        this._cs.push(c)
+      } else {
         const rseq = this._rseq()
         this._writer.json({ ...r, rseq } as EnvelopeRecord)
-        this._rseqs.push(rseq)
-        this._refs.push(null)
+        this._push(rseq, connRefs(c))
       }
     } catch (err) {
       this._droppedRecords += 1
@@ -123,19 +130,22 @@ export class FrameBuffer implements RecordSink {
   }
 
   /**
-   * Whole frames a worker encoded, appended and, in the page, numbered.
+   * Whole frames a worker encoded, appended and, in the page, numbered. `cs`
+   * is the connection each JSON frame's record names, or -1.
    *
    * Refused whole when they would take the buffer past its cap: splitting them
    * could separate a `ctrl` record from its raw frame. Returns whether they
    * were taken, so the caller can count the refused records as dropped.
    */
-  append(frames: Uint8Array, count: number): boolean {
+  append(frames: Uint8Array, count: number, cs: readonly number[]): boolean {
     if (count === 0) return true
     if (this._writer.byteLength + frames.byteLength > this._maxPending()) return false
     if (this._rseq === undefined) {
       this._writer.append(frames, count)
+      for (const c of cs) this._cs.push(c)
       return true
     }
+    let k = 0
     let at = 0
     const view = new DataView(frames.buffer, frames.byteOffset, frames.byteLength)
     for (let i = 0; i < count; i++) {
@@ -144,10 +154,11 @@ export class FrameBuffer implements RecordSink {
       const frame = frames.subarray(at, at + 4 + n)
       if ((prefix & FRAME_RAW_FLAG) !== 0) this._writer.append(frame, 1)
       else {
+        const c = cs[k++] ?? -1
+        if (c >= 0) this.beforeConn(c)
         const rseq = this._rseq()
         this._writer.append(numbered(frame, rseq), 1)
-        this._rseqs.push(rseq)
-        this._refs.push(null)
+        this._push(rseq, connRefs(c))
       }
       at += 4 + n
     }
@@ -162,10 +173,25 @@ export class FrameBuffer implements RecordSink {
   facts(f: EncodedFacts): void {
     if (f.count === 0) return
     this._writer.append(f.frames, f.count)
-    for (const r of f.records) {
-      this._rseqs.push(r.rseq)
-      this._refs.push(r.refs)
-    }
+    for (const r of f.records) this._push(r.rseq, r.refs)
+  }
+
+  /**
+   * A record naming connection `c` is about to be buffered and numbered. The
+   * flush queue seals what is buffered first when the body could not list it.
+   */
+  protected beforeConn(_c: number): void {}
+
+  /** How many buffered records name each connection. */
+  protected get namedConns(): ReadonlyMap<number, number> {
+    return this._conns
+  }
+
+  private _push(rseq: number, refs: RecordRefs | null): void {
+    this._rseqs.push(rseq)
+    this._refs.push(refs)
+    if (refs === null) return
+    for (const c of refs.c) this._conns.set(c, (this._conns.get(c) ?? 0) + 1)
   }
 
   /** The frames so far, as a view the next write may overwrite. Nothing is reset. */
@@ -205,13 +231,19 @@ export class FrameBuffer implements RecordSink {
    * The buffered frames and how many there are, unsealed, and reset. A
    * worker's probe hands these to its page, which seals them.
    */
-  takeFrames(): { readonly frames: Uint8Array; readonly count: number } {
+  takeFrames(): {
+    readonly frames: Uint8Array
+    readonly count: number
+    readonly cs: readonly number[]
+  } {
     const count = this._writer.frameCount
+    const cs = this._cs
     this._takes += 1
     this._release(this._refs)
     this._rseqs = []
     this._refs = []
-    return { frames: this._writer.take(), count }
+    this._cs = []
+    return { frames: this._writer.take(), count, cs }
   }
 
   /** Remove the first `count` frames, `bytes` long, which the caller has sealed. */
@@ -225,14 +257,33 @@ export class FrameBuffer implements RecordSink {
 
   private _release(refs: readonly (RecordRefs | null)[]): void {
     const f = this._onRelease
-    if (f === undefined) return
-    for (const r of refs) if (r !== null) f(r)
+    for (const r of refs) {
+      if (r === null) continue
+      for (const c of r.c) {
+        const n = (this._conns.get(c) ?? 0) - 1
+        if (n > 0) this._conns.set(c, n)
+        else this._conns.delete(c)
+      }
+      f?.(r)
+    }
   }
 
   /** The buffer behind frames {@link takeFrames} returned, which nothing reads any more. */
   recycle(frames: Uint8Array): void {
     this._writer.recycle(frames)
   }
+}
+
+const NO_TRACKS: ReadonlySet<number> = new Set()
+
+/** The connection a record names, or -1. */
+function connOf(r: EnvelopeRecord): number {
+  const c = (r as { c?: unknown }).c
+  return typeof c === 'number' ? c : -1
+}
+
+function connRefs(c: number): RecordRefs | null {
+  return c < 0 ? null : { ti: NO_TRACKS, c: new Set([c]) }
 }
 
 /** One JSON frame with `rseq` as its record's last field. */
@@ -245,7 +296,7 @@ function numbered(frame: Uint8Array, rseq: number): Uint8Array {
 }
 
 /** How many of the first `count` frames of `bytes` are records rather than raw. */
-function recordsIn(bytes: Uint8Array, count: number): number {
+export function recordsIn(bytes: Uint8Array, count: number): number {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
   let at = 0
   let n = 0

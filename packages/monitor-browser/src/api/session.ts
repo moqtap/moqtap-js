@@ -375,6 +375,9 @@ export class CollectorRuntime {
       droppedRecords: () => this._emitter.droppedRecords + this._dropped(),
       maxPendingBytes: () => this._cap(),
       onInternalError: this._onError,
+      full: () => {
+        if (this._sealQueued() !== null) void this._drain()
+      },
       appClock: () => this._appOffset(),
       timing: () => {
         const own = config.upload.timing
@@ -934,14 +937,14 @@ export class CollectorRuntime {
       monoBase: (origin) => (self._ports.timeOrigin ?? performance.timeOrigin) - origin,
       begin: () => self._beginNow(),
       writeLink: (id, ev) => self._writeLink(id, ev),
-      append: (frames, n) => {
+      append: (frames, n, cs) => {
         // Forwards can arrive faster than the byte seal they schedule runs:
         // what the buffer cannot take on top of what it holds, it takes once
         // that is sealed.
-        let taken = self._queue.append(frames, n)
+        let taken = self._queue.append(frames, n, cs)
         if (!taken && self._queue.frameCount > 0) {
           if (self._seal() !== null) void self._drain()
-          taken = self._queue.append(frames, n)
+          taken = self._queue.append(frames, n, cs)
         }
         if (taken) self._buffered(frames.byteLength)
         else self._forwardRefused += n
@@ -951,8 +954,8 @@ export class CollectorRuntime {
         self._emitter.noteDroppedObjects(t.dropped ?? 0)
       },
       noteConns: (open, gone) => {
-        for (const s of open) self._emitter.noteConn(s.conn.c, s.conn.draft, s.relay)
-        for (const c of gone) self._emitter.noteConnClosed(c.c)
+        for (const k of open) self._emitter.noteConn(k.c, k.draft, k.relay)
+        for (const c of gone) self._emitter.noteConnClosed(c)
       },
       ensureSetup: () => self._ensureSetup(),
       clockBreak: () => {

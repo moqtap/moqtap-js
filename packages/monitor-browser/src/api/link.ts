@@ -12,7 +12,14 @@
  */
 
 import type { Taken } from '../rollup/runs.js'
-import type { BucketKey, DetailLevel, Mono, RollupRecord, TriggerKind } from '../types.js'
+import type {
+  BucketKey,
+  DetailLevel,
+  Mono,
+  RollupRecord,
+  SupportedDraft,
+  TriggerKind,
+} from '../types.js'
 import type { ConnectionSnapshot, RealmConfig } from './realm.js'
 
 /** Namespaces every link message, so a customer's own traffic is never mistaken for one. */
@@ -23,7 +30,7 @@ export const HANDSHAKE = '__moqtap_collector__'
  * from another release stays unlinked and the page reports the link as
  * `timeout` rather than mixing two record formats in one session.
  */
-export const LINK_VERSION = 6
+export const LINK_VERSION = 7
 
 /**
  * How often a probe hands its records to the page, in ms. Fixed rather than
@@ -81,6 +88,15 @@ export interface FramesPart {
   readonly byteLength: number
   /** How many frames. */
   readonly n: number
+  /** The connection each JSON frame's record names, or -1, in order. */
+  readonly cs: readonly number[]
+}
+
+/** A connection as a page's bodies declare it. */
+export interface ConnNote {
+  readonly c: number
+  readonly draft: SupportedDraft | null
+  readonly relay: string
 }
 
 export type ForwardPart = FramesPart
@@ -111,6 +127,11 @@ export interface ForwardMessage {
    */
   readonly runs?: Taken
   readonly conns: readonly ConnectionSnapshot[]
+  /**
+   * Connections closed since the last forward, including those opened since,
+   * which `conns` never showed. Absent when none.
+   */
+  readonly closed?: readonly ConnNote[]
   /** The probe's clock broke after what this forward holds: the page seals it under the old epoch. */
   readonly brk?: true
 }

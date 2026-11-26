@@ -31,6 +31,7 @@ import {
   Uploader,
 } from '../../flush/index.js'
 import type { ClockSource } from '../../types.js'
+import { keepaliveQuotaFetch } from '../support/keepalive-quota.js'
 
 /* ── helpers ─────────────────────────────────────────────────────────────── */
 
@@ -726,5 +727,50 @@ describe('sendTail when the platform will not take a beacon', () => {
     expect(outcome).toBe(false)
     expect(beaconCalls).toBe(0)
     expect(calls).toEqual([])
+  })
+})
+
+describe('the keepalive quota: every response body is read to the end', () => {
+  const big = (seq: number): Chunk => chunk(seq, new Uint8Array(20 * 1024))
+
+  it('on an accepted, a refused and a retried upload alike', async () => {
+    for (const code of [202, 400, 503]) {
+      const f = keepaliveQuotaFetch(code)
+      const u = uploaderWith(f.impl, { maxAttempts: 3 })
+      for (let seq = 0; seq < 8; seq += 1) await u.send(big(seq), undefined, true)
+      expect(f.refused).toBe(0)
+      expect(f.posts).toHaveLength(code === 503 ? 24 : 8)
+      expect(f.inFlight()).toBe(0)
+    }
+  })
+
+  it('on the clock exchange', async () => {
+    let read = false
+    const reply = new ReadableStream<Uint8Array>(
+      {
+        pull(c) {
+          read = true
+          c.close()
+        },
+      },
+      { highWaterMark: 0 },
+    )
+    const impl = (() => Promise.resolve(new Response(reply, { status: 200 }))) as typeof fetch
+    expect(await uploaderWith(impl).probe('i1')).toBe(true)
+    expect(read).toBe(true)
+  })
+
+  it('on the tail sent as a keepalive fetch', async () => {
+    const f = keepaliveQuotaFetch()
+    for (let n = 0; n < 8; n += 1) {
+      const outcome = sendTail('https://ingest.test/v1/ingest', new Uint8Array(20 * 1024), {
+        beacon: () => false,
+        fetchImpl: f.impl,
+      })
+      expect(outcome).toBe('keepalive')
+      await vi.waitFor(() => expect([f.posts.length, f.inFlight()]).toEqual([n + 1, 0]))
+    }
+    expect(f.refused).toBe(0)
+    expect(f.posts).toHaveLength(8)
   })
 })

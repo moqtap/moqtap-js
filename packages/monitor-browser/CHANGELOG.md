@@ -6,6 +6,22 @@ until 0.11.0, will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.14.0] - 2026-11-27
+
+### Changed
+
+- **Breaking:** a page and its workers must use this release: a 0.13.0 worker
+  no longer links to a 0.14.0 page, which records it as a link `timeout`. The
+  page and worker APIs are unchanged.
+
+### Fixed
+
+- A connection a linked worker opened and closed between two forwards could
+  be left out of a body's `conn[]`, and ingest refused the whole body.
+- A body could name more than 64 connections.
+- Uploads from a hidden page stopped after about 64 KiB until the page was
+  shown again or closed.
+
 ## [0.13.0] - 2026-11-18
 
 ### Changed

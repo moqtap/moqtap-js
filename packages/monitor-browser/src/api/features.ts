@@ -43,15 +43,9 @@ import type {
   TriggerKind,
 } from '../types.js'
 import type { DormantClaim, DormantState } from './dormant.js'
-import type { PageMessage } from './link.js'
+import type { ConnNote, PageMessage } from './link.js'
 import type { UsageMeter } from './meter.js'
-import type {
-  ConnectionSnapshot,
-  ConnectionState,
-  RealmConfig,
-  RealmObserver,
-  RealmOptions,
-} from './realm.js'
+import type { ConnectionState, RealmConfig, RealmObserver, RealmOptions } from './realm.js'
 import type { LinkEvent, MessageTarget } from './session.js'
 
 /* ── drafts ──────────────────────────────────────────────────────────────── */
@@ -187,12 +181,12 @@ export interface LinkOwner {
   /** A linked worker constructed a `WebTransport` while the session waited for one. */
   begin(): void
   writeLink(id: string, ev: LinkRecord['ev']): void
-  /** Frames a probe forwarded as they are. */
-  append(frames: Uint8Array, n: number): void
+  /** Frames a probe forwarded as they are, with the connection each JSON frame names, or -1. */
+  append(frames: Uint8Array, n: number, cs: readonly number[]): void
   /** Runs and marks a probe forwarded, sealed into the page's next body. */
   absorbRuns(t: Taken): void
-  /** A probe's open connections as of its last forward; `gone` are those it no longer reports. */
-  noteConns(open: readonly ConnectionSnapshot[], gone: readonly ConnectionState[]): void
+  /** `open` are listed in bodies from now on; `gone` are those that closed. */
+  noteConns(open: readonly ConnNote[], gone: readonly number[]): void
   ensureSetup(): void
   /** A probe's clock broke after its last forward: seal, raise the epoch, probe. */
   clockBreak(): void

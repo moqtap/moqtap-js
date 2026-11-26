@@ -19,7 +19,7 @@
 import type { DraftSet } from '../draft/index.js'
 import { splitFrames } from '../envelope/index.js'
 import { BreakCheck } from '../flush/clock-sync.js'
-import { FrameBuffer } from '../flush/frame-buffer.js'
+import { FrameBuffer, recordsIn } from '../flush/frame-buffer.js'
 import type { TriggerEvent } from '../recorder/index.js'
 import type { TransportHook } from '../transport/index.js'
 import type { ClockSource, DetailLevel, Mono, RollupRecord } from '../types.js'
@@ -29,6 +29,7 @@ import { TRIGGER_CAPTURE_LEVEL } from './escalation.js'
 import type { FlightRecorderFeature } from './features.js'
 import {
   type CallMessage,
+  type ConnNote,
   envelope,
   FORWARD_INTERVAL_MS,
   type ForwardMessage,
@@ -96,6 +97,10 @@ export class ProbeRuntime {
   private _nextConn: number
   /** Ordinals of this worker's hooked sessions still open. */
   private readonly _connIds = new Map<string, number>()
+  /** The open connections, as the page's bodies declare them. */
+  private readonly _conns = new Map<number, ConnNote>()
+  /** Connections closed since the last forward. */
+  private _closed: ConnNote[] = []
 
   private _ids: { sessionId: string; instanceId: string }
   private _config: RealmConfig
@@ -192,6 +197,13 @@ export class ProbeRuntime {
           },
         },
         level: () => this._level,
+        onConn: (c, draft, relay) => this._conns.set(c, { c, draft, relay }),
+        onConnGone: (c) => {
+          const k = this._conns.get(c)
+          if (k === undefined) return
+          this._conns.delete(c)
+          this._closed.push(k)
+        },
         onTrigger: (e) => this._trigger(e),
         onConnReady: () => {
           this._ready = true
@@ -317,13 +329,15 @@ export class ProbeRuntime {
       taken.bw !== undefined ||
       taken.runEnds !== undefined
     const hasFrames = this._buffer.frameCount > 0
-    const closed = this._rollups
+    const intervals = this._rollups
+    const shut = this._closed
     const brk = this._brk
     if (
       !brk &&
       !hasFrames &&
       !hasRuns &&
-      closed.length === 0 &&
+      intervals.length === 0 &&
+      shut.length === 0 &&
       now - this._lastPost < HEARTBEAT_MS
     ) {
       return
@@ -331,25 +345,41 @@ export class ProbeRuntime {
     const conns = realm.snapshots()
     const dropped = this._buffer.droppedRecords + realm.droppedRecords
     const ready = this._ready
-    const rollups = closed.length > 0 ? { rollups: closed } : {}
+    const rollups = intervals.length > 0 ? { rollups: intervals } : {}
     const runs = hasRuns ? { runs: taken } : {}
+    const closed = shut.length > 0 ? { closed: shut } : {}
     const broke = brk ? { brk: true as const } : {}
     this._rollups = []
+    this._closed = []
     this._lastPost = now
     this._brk = false
+    const fwd = {
+      t: 'fwd',
+      dropped,
+      ready,
+      ...rollups,
+      ...runs,
+      conns,
+      ...closed,
+      ...broke,
+    } as const
     if (!hasFrames) {
-      this._post({ t: 'fwd', n: 0, dropped, ready, ...rollups, ...runs, conns, ...broke }, [])
+      this._post({ ...fwd, n: 0 }, [])
       return
     }
-    const { frames, count } = this._buffer.takeFrames()
-    const parts =
-      frames.byteLength <= this._plainMax
-        ? [framesPart(frames, count)]
-        : splitFrames(frames, count, this._plainMax / 2).map((p) =>
-            framesPart(p.bytes.slice(), p.count),
-          )
+    const { frames, count, cs } = this._buffer.takeFrames()
+    let parts: FramesPart[]
+    if (frames.byteLength <= this._plainMax) parts = [framesPart(frames, count, cs)]
+    else {
+      let at = 0
+      parts = splitFrames(frames, count, this._plainMax / 2).map((p) => {
+        const k = recordsIn(p.bytes, p.count)
+        at += k
+        return framesPart(p.bytes.slice(), p.count, cs.slice(at - k, at))
+      })
+    }
     this._post(
-      { t: 'fwd', parts, n: count, dropped, ready, ...rollups, ...runs, conns, ...broke },
+      { ...fwd, parts, n: count },
       parts.map((p) => p.frames),
     )
   }
@@ -357,7 +387,7 @@ export class ProbeRuntime {
   private _post(message: Omit<ForwardMessage, 'seq'>, transfer: Transferable[]): void {
     if (this._stopped) return
     const seq = ++this._seq
-    // A compressed part is a body of its own; frames join the page's buffer.
+    // Bytes forwarded that the page has not yet taken in.
     let bytes = 0
     for (const p of message.parts ?? []) bytes += p.byteLength
     if (bytes > 0) {
@@ -446,6 +476,7 @@ export class ProbeRuntime {
     this._realm?.detach()
     this._realm?.clear()
     this._rollups = []
+    this._closed = []
     const clear = this._ports.clearTimer ?? ((h: unknown) => clearTimeout(h as never))
     if (this._forwardHandle !== undefined) clear(this._forwardHandle)
     if (this._intervalHandle !== undefined) clear(this._intervalHandle)
@@ -462,7 +493,7 @@ export class ProbeRuntime {
  * Frames as they are. Their whole buffer is transferred, so `frames` must be
  * the only view onto it that anything still reads.
  */
-function framesPart(frames: Uint8Array, n: number): FramesPart {
+function framesPart(frames: Uint8Array, n: number, cs: readonly number[]): FramesPart {
   const owned = frames.byteOffset === 0 ? frames : frames.slice()
-  return { frames: owned.buffer as ArrayBuffer, byteLength: owned.byteLength, n }
+  return { frames: owned.buffer as ArrayBuffer, byteLength: owned.byteLength, n, cs }
 }

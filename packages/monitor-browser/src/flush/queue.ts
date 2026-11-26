@@ -73,6 +73,11 @@ export interface FlushQueueOptions extends Omit<FrameBufferOptions, 'rseq' | 'on
   readonly nextSeal?: (throughMs: number) => number | undefined
   /** Records dropped on the device before encoding, cumulative. */
   readonly droppedRecords?: () => number
+  /**
+   * Called before a record that would take the open body past
+   * `MAX_BODY_CONNS` connections, to seal what is buffered first.
+   */
+  readonly full?: () => void
   /** The integrator's offset to UTC as of now, read at each seal. */
   readonly appClock?: () => AppOffset | undefined
   /** The timing records are encoded at, read as each is buffered. */
@@ -135,6 +140,7 @@ export class FlushQueue extends FrameBuffer {
   private readonly _appClock: () => AppOffset | undefined
   private readonly _timing: () => Timing
   private readonly _ss: () => SessionIdSource | undefined
+  private readonly _full: () => void
   /** The timing of the buffered records: a body holds one. */
   private _bufTiming: Timing = 'object'
 
@@ -154,6 +160,7 @@ export class FlushQueue extends FrameBuffer {
     this._appClock = opts.appClock ?? (() => undefined)
     this._timing = opts.timing ?? (() => 'object')
     this._ss = opts.ss ?? (() => undefined)
+    this._full = opts.full ?? (() => {})
   }
 
   /** The number the next seal will take. Bodies so far are `0 … nextSeq - 1`. */
@@ -210,10 +217,15 @@ export class FlushQueue extends FrameBuffer {
       for (const x of part) if (!e.hasTrack(x.key)) fresh.add(bucketKeyString(x.key))
       if (e.trackCount + fresh.size > MAX_BODY_TRACKS) return false
     }
-    const named = this.refsOf(this.records).c
-    if (named.size + conns.size <= MAX_BODY_CONNS) return true
-    for (const c of conns) named.add(c)
-    return named.size <= MAX_BODY_CONNS
+    const named = this.namedConns
+    let n = named.size
+    for (const c of conns) if (!named.has(c)) n += 1
+    return n <= MAX_BODY_CONNS
+  }
+
+  protected override beforeConn(c: number): void {
+    const named = this.namedConns
+    if (named.size >= MAX_BODY_CONNS && !named.has(c)) this._full()
   }
 
   /**

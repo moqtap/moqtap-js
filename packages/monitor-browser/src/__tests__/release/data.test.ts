@@ -221,9 +221,10 @@ async function uploaded(name: string, posts: readonly Post[]): Promise<Body[]> {
       ...facts.ends.map((e) => e.c),
       ...facts.bw.map((b) => b.c),
       ...facts.runEnds.map((e) => e.c),
-      ...records.flatMap((r) =>
-        r.t === 'ctrl' || r.t === 'conn-open' || r.t === 'conn-close' ? [r.c as number] : [],
-      ),
+      ...records.flatMap((r) => {
+        const c = (r as { c?: unknown }).c
+        return typeof c === 'number' ? [c] : []
+      }),
     ]
     for (const c of of(records, 'conn-open')) open.add(c.c)
     for (const c of [...named, ...open]) expect(listed.has(c), `body ${i} lists c ${c}`).toBe(true)

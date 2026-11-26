@@ -98,21 +98,21 @@ const CEILING_GZ = {
   /** `./draftNN`: one draft, every feature. */
   draft: 73_000,
   /** `./draftNN/thin`: one draft, no optional feature. */
-  thin: 59_500,
+  thin: 60_000,
   /** `compose({ features: [workers] })`: a page whose transports live in its workers. */
   linked: 30_000,
   /**
    * `compose({ features: [workers, escalation, persistence] })` built for
    * es2019 and es2020, where `#` members cost WeakMap helpers.
    */
-  es2019: 38_000,
+  es2019: 38_500,
   es2020: 36_500,
   /** `./worker`: every draft and the flight recorder. */
   worker: 64_000,
   /** `./draftNN/worker`. */
-  draftWorker: 44_500,
+  draftWorker: 45_000,
   /** `./draftNN/thin/worker`. */
-  thinWorker: 40_000,
+  thinWorker: 40_500,
 } as const
 
 /**
