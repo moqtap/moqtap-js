@@ -331,6 +331,20 @@ export class ByteRing {
     return out
   }
 
+  /**
+   * {@link snapshotWindow} from the oldest entry, with `data` a view onto the
+   * ring rather than a copy: valid only until the next push.
+   */
+  viewUntil(toMono: Mono): RingEntry[] {
+    const out: RingEntry[] = []
+    for (let n = 0; n < this.count; n++) {
+      const slot = this.slotOfNth(n)
+      if (this.slotAt[slot]! > toMono) break
+      out.push(this.entryAt(slot, true))
+    }
+    return out
+  }
+
   /** The live entries for one stream, in arrival order. */
   snapshotStream(streamId: number): RingEntry[] {
     const out: RingEntry[] = []
@@ -448,7 +462,7 @@ export class ByteRing {
     return slot >= this.maxEntries ? slot - this.maxEntries : slot
   }
 
-  private entryAt(slot: number): RingEntry {
+  private entryAt(slot: number, view = false): RingEntry {
     const off = this.slotOff[slot]!
     const len = this.slotLen[slot]!
     const flags = this.slotFlags[slot]!
@@ -459,7 +473,7 @@ export class ByteRing {
       dir: (flags & FLAG_TX) !== 0 ? 'tx' : 'rx',
       control: (flags & FLAG_CONTROL) !== 0,
       atMono: this.slotAt[slot]!,
-      data: this.buf.slice(off, off + len),
+      data: view ? this.buf.subarray(off, off + len) : this.buf.slice(off, off + len),
     }
   }
 }

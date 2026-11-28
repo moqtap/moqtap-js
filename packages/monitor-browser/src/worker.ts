@@ -15,4 +15,4 @@ import { flightRecorder } from './features/flight-recorder.js'
 
 export const initWorker = composeWorker({ drafts: ALL_DRAFTS, features: [flightRecorder] })
 export type { InitWorker, WorkerProbe } from './api/worker.js'
-export type { DetailLevel } from './types.js'
+export type { DetailLevel, EscalateOptions, PlayerStall } from './types.js'

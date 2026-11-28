@@ -44,6 +44,8 @@ interface Harness {
 async function harness(
   level: DetailLevel = 'headers+sizes',
   clock?: ClockSource,
+  /** The hook stamps chunks on `clock` too, as the dormant hook and the probe share one. */
+  shared = false,
 ): Promise<Harness> {
   const forwards: ForwardMessage[] = []
   const errors: unknown[] = []
@@ -74,7 +76,7 @@ async function harness(
     config: { metrics, flightRecorder, limits, privacy, upload, context },
   }
   const realm: { WebTransport?: unknown } = { WebTransport: MockWebTransport }
-  const hook = installWebTransportHook(realm, null)
+  const hook = installWebTransportHook(realm, null, shared && clock ? { clock } : {})
   // The probe's own timers never fire here: the test runs each one it needs.
   const timers: { fn: () => void; ms: number }[] = []
   const probe = new ProbeRuntime(linked, port, hook, workerBuild, {
@@ -233,13 +235,16 @@ describe('a probe’s runs', () => {
 })
 
 describe('a probe’s clock', () => {
-  it('forwards what it captured before a break at once, marked, and what came after later', async () => {
+  it.each([
+    ['its own', false],
+    ['the hook’s', true],
+  ])('on %s clock, forwards what it captured before a break at once, marked, and what came after later', async (_, shared) => {
     let skew = 0
     const clock: ClockSource = {
       now: () => performance.now(),
       wall: () => performance.now() + skew,
     }
-    const h = await harness('baseline', clock)
+    const h = await harness('baseline', clock, shared)
     await h.send(0, 2)
     // Suspended: the monotonic clock stood still while wall time went on.
     skew = 60_000
@@ -253,6 +258,23 @@ describe('a probe’s clock', () => {
     expect(marked[0]?.runs?.runs.map((r) => r.g)).toEqual([0n])
     const after = h.forwards.slice(h.forwards.indexOf(marked[0]!) + 1)
     expect(after.flatMap((f) => f.runs?.runs.map((r) => r.g) ?? [])).toEqual([1n])
+  })
+
+  it('on the hook’s clock, checks a chunk at the time the hook stamped it', async () => {
+    let reads = 0
+    const clock: ClockSource = {
+      now: () => {
+        reads++
+        return performance.now()
+      },
+      wall: () => Date.now(),
+    }
+    const h = await harness('baseline', clock, true)
+    reads = 0
+    await h.send(0, 3)
+    h.stop()
+    // The hook's stamps on the stream's arrival, its one chunk and its end, and none for the check.
+    expect(reads).toBe(3)
   })
 })
 

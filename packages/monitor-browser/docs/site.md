@@ -1,7 +1,7 @@
 ---
 title: "@moqtap/monitor-browser"
 description: Measure MoQT delivery health from real viewers' browsers. Per-track stalls, gaps, cadence and control latency, with no change to your player code.
-version: 0.14.0
+version: 0.15.0
 ---
 
 **Measure MoQT delivery health from real viewers' browsers.**
@@ -300,7 +300,8 @@ await transport.ready
 vitals.annotate('joined', undefined, vitals.connectionIdOf(transport))
 ```
 
-The worker's `annotate()`, `observe()`, `escalate()` and `resolve()` go to the page's session.
+The worker's `annotate()`, `observe()`, `escalate()` and `resolve()` go to the page's session;
+`escalate(..., { dump: true })` also dumps that worker's flight recorder.
 Calls made before the worker is linked are kept until it is. As in the page, calls made before
 a session begins are dropped; a `WebTransport` the worker constructs begins one. All
 configuration comes from the page's `init()`. `ids()` in the worker returns `null` until it is
@@ -398,8 +399,8 @@ const vitals = init({
   flightRecorder: {
     depth: '32MB',
     triggers: {
-      stall: { afterMs: 2000 },
-      cadence: { multiple: 3, minSamples: 20 },
+      player: {},
+      cadence: { multiple: 3, minSamples: 60, minGapMs: 250 },
     },
   },
 })
@@ -407,15 +408,22 @@ const vitals = init({
 
 | Trigger | Fires when |
 |---|---|
-| `stall` | a track has received nothing for `afterMs` (default 2000), once its median gap is established (`cadence.minSamples` gaps, or 20) and shorter than `afterMs` |
-| `cadence` | a gap between objects exceeds `multiple` × the track's median gap (default 3×), once at least `minSamples` gaps (default 20) have been seen |
+| `player` | your player reports a stall with `escalate(level, reason, { dump: true })`; see below |
+| `cadence` | a gap between objects exceeds `multiple` × the track's median gap (default 3×) and `minGapMs` (default 0), once at least `minSamples` gaps (default 20) have been seen |
+| `gap` | a track has received nothing for `afterMs` (default 2000), once its median gap is established (`cadence.minSamples` gaps, or 20) and shorter than `afterMs` |
 
 Because `cadence` is relative to each track's own median, one setting works for a 2-second-GOP
-video track (fires after 6 s) and a 250 ms audio track (fires after 750 ms).
+video track (fires after 6 s) and a 250 ms audio track (fires after 750 ms). On a track with a
+short median, such as 60 fps video, `minGapMs` keeps network jitter from firing it.
 
-All triggers are **off** unless you list them. Triggers open at most one capture window every 30
-seconds in a session, and on any one track. No trigger fires on a track that is no longer
-subscribed or fetching, or whose connection has closed, and `stall` needs a subscribe or fetch
+`gap` measures delivery, not playback: the player's buffer may carry it through without a stall.
+It does not fire on a track whose objects are normally further apart than `afterMs`, such as a
+catalog. `stall` is accepted as another name for `gap`; a config with both uses
+`gap` and reports `MQ1117`. Records name the trigger `stall` either way.
+
+All triggers are **off** unless you list them. Each page or worker fires at most one dump every
+30 seconds, and on any one track. No trigger fires on a track that is no longer
+subscribed or fetching, or whose connection has closed, and `gap` needs a subscribe or fetch
 the collector saw for that track.
 
 `depth` is a memory limit on the viewer's device (a size string like `'32MB'` or a number of
@@ -427,6 +435,25 @@ A dump too large for one upload is sent in slices. Each slice is a `flight` reco
 `parts`, `dump` and `dumpEnd`; group them by `conn` and `dump`. `truncated` on a flight record
 also means the oldest objects were left out to fit the dump's budget, and `windowStart` is then
 the first object kept. A dump sent in one record has none of these fields.
+
+Only your player can see its buffer run dry. Arm `player: {}` and report the stall from its
+stall handler:
+
+```typescript
+video.addEventListener('waiting', () => {
+  const b = video.buffered
+  const bufferAheadS = b.length > 0 ? b.end(b.length - 1) - video.currentTime : 0
+  vitals.escalate('headers', 'rebuffer', { dump: true, stall: { bufferAheadS, reason: 'waiting' } })
+})
+video.addEventListener('playing', () => vitals.resolve())
+```
+
+This opens a manual capture window and dumps the flight recorder of the page and of every linked
+worker, one `flight` record per open connection, with trigger `player`. The record carries
+`stall`: `bufferAheadS` to the millisecond, and `reason` cut to 64 characters. A dump counts
+toward the 30 s limit like any trigger, so a second stall inside it raises the level but dumps
+nothing. Without `player: {}`, `dump: true` has no effect. `escalate(..., { dump: true })` on a
+`WorkerProbe` dumps only that worker.
 
 The capture window closes when you call `resolve()`, after `flightRecorder.windowMs` (15 s by
 default), when the recorder's memory has filled with data from after the trigger, or when the
@@ -506,7 +533,7 @@ init({
 | `metrics.intervalMs` | `10000` | How often a rollup closes, at the latest. |
 | `metrics.maxTracks` | `1024` | Tracks followed per session. Tracks over the limit are counted, not silently dropped. |
 | `flightRecorder.depth` | `'32MB'` | Memory the recorder may use, per page or worker that opens a `WebTransport`. |
-| `flightRecorder.triggers` | none | `stall`, `cadence`. All off unless listed. |
+| `flightRecorder.triggers` | none | `player`, `cadence`, `gap` (or `stall`). All off unless listed. |
 | `flightRecorder.windowMs` | `15000` | How long a trigger's capture window stays open without `resolve()`. |
 | `budget.elevatedMinutes` | `60` | Elevated time allowed per page load. When it's used up the page load drops to `baseline` and refuses further escalation. |
 | `upload.intervalMs` | `60000` | Upload at least this often. |
@@ -581,19 +608,19 @@ and `gzip -9` (`bun run size` in the package):
 
 | What the browser downloads | gzipped |
 |---|---:|
-| `@moqtap/monitor-browser`: every draft, every feature | 90.1 KB |
-| `@moqtap/monitor-browser/draftNN`: one draft, every feature | 67.1–71.2 KB |
-| `@moqtap/monitor-browser/draftNN/thin`: one draft, no optional feature | 54.4–58.5 KB |
-| `compose({ features: [workers] })`: a page whose connections are in a worker | 29.3 KB |
-| `@moqtap/monitor-browser/worker`: every draft, in a worker | 62.5 KB |
-| `@moqtap/monitor-browser/draftNN/worker`: one draft, in a worker | 39.7–43.8 KB |
-| `@moqtap/monitor-browser/draftNN/thin/worker`: one draft, no flight recorder | 35.2–39.3 KB |
+| `@moqtap/monitor-browser`: every draft, every feature | 91.2 KB |
+| `@moqtap/monitor-browser/draftNN`: one draft, every feature | 68.2–72.3 KB |
+| `@moqtap/monitor-browser/draftNN/thin`: one draft, no optional feature | 55.0–59.1 KB |
+| `compose({ features: [workers] })`: a page whose connections are in a worker | 29.7 KB |
+| `@moqtap/monitor-browser/worker`: every draft, in a worker | 63.5 KB |
+| `@moqtap/monitor-browser/draftNN/worker`: one draft, in a worker | 40.7–44.8 KB |
+| `@moqtap/monitor-browser/draftNN/thin/worker`: one draft, no flight recorder | 35.8–39.9 KB |
 
 The optional features are:
 
 - `workers`: `linkWorker()`.
 - `escalation`: `escalate()`, and a `detail` above `baseline`.
-- `flightRecorder`: the `stall` and `cadence` triggers. A page needs `escalation` with it.
+- `flightRecorder`: the triggers and the dumps they fire. A page needs `escalation` with it.
 - `customMetrics`: `defineMetric()` and `observe()`.
 - `persistence`: stores each upload in IndexedDB until ingest accepts it, so one the page could
   not send goes out on the next page load that constructs a `WebTransport`. It also keeps a hold

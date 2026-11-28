@@ -25,6 +25,7 @@ import type {
   CollectorConfig,
   ContextUpdate,
   DetailLevel,
+  EscalateOptions,
   Identity,
   MetricDefinition,
   ResolvedConfig,
@@ -32,6 +33,7 @@ import type {
 } from '../types.js'
 import { COLLECTOR_VERSION } from '../version.js'
 import { type ConfigProblem, contextText, mintId, resolveConfig, sentActorId } from './config.js'
+import { triggersArmed } from './defaults.js'
 import type { ConnectionState } from './realm.js'
 import { type Build, CollectorRuntime, type MessageTarget, type RuntimePorts } from './session.js'
 
@@ -89,8 +91,13 @@ export interface Collector {
   defineMetric(name: string, d: MetricDefinition): void
   /** Record a custom metric sample. */
   observe(name: string, value: number, labels?: Record<string, string>): void
-  /** Raise the detail level for the page and every linked worker, opening one capture window that counts toward recording minutes. */
-  escalate(level: DetailLevel, reason?: string): void
+  /**
+   * Raise the detail level for the page and every linked worker, opening one
+   * capture window that counts toward recording minutes. With `opts.dump`,
+   * the page and every linked worker also dump their flight recorders, as
+   * trigger kind `player`, carrying `opts.stall`.
+   */
+  escalate(level: DetailLevel, reason?: string, opts?: EscalateOptions): void
   /**
    * Close the capture window. Safe when none is open, and safe to call twice.
    *
@@ -258,8 +265,8 @@ class PendingCollector implements Collector {
     })
   }
 
-  escalate(level: DetailLevel, reason?: string): void {
-    this.#defer((r) => r.escalate(level, reason))
+  escalate(level: DetailLevel, reason?: string, opts?: EscalateOptions): void {
+    this.#defer((r) => r.escalate(level, reason, opts))
   }
 
   resolve(reason?: string): void {
@@ -379,8 +386,7 @@ export function initWith(
   if (features.escalation === undefined && resolved.detail !== 'baseline') {
     report({ key: 'detail', code: MQ1006, got: 'escalation' })
   }
-  const triggers = resolved.flightRecorder.triggers
-  if (triggers.stall !== undefined || triggers.cadence !== undefined) {
+  if (triggersArmed(resolved.flightRecorder.triggers)) {
     // A trigger dumps the recorder and opens a capture window: both halves.
     // The recorder runs wherever the WebTransport is, so a page that links
     // workers may leave it to them. Whether it did is known only once a

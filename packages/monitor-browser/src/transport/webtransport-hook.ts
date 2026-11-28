@@ -134,6 +134,8 @@ export interface TransportHook {
    * Idempotent.
    */
   uninstall(): void
+  /** The clock every `at` it stamps is read from. */
+  readonly clock?: ClockSource
 }
 
 /* ── minimal structural types for the objects we patch ───────────────────── */
@@ -696,7 +698,12 @@ export function installWebTransportHook(
       stack === undefined
         ? { sessionId: state.id, streamId, direction, bidi, control, data, at }
         : { sessionId: state.id, streamId, direction, bidi, control, data, at, stack }
-    deliver((o) => o.onStreamData(chunk))
+    // `deliver` inlined: this runs once per chunk.
+    try {
+      current.onStreamData(chunk)
+    } catch (err) {
+      fail(err)
+    }
   }
 
   function instrumentReadable(
@@ -900,29 +907,28 @@ export function installWebTransportHook(
     const origRead = (
       r.read as (...a: unknown[]) => Promise<{ done: boolean; value?: unknown }>
     ).bind(reader)
+    // Outside `read`, which runs once per chunk.
+    const settled = (result: { done: boolean; value?: unknown }) => {
+      try {
+        if (result.done) onDone(clock.now())
+        else onValue(result.value, clock.now())
+      } catch (err) {
+        fail(err)
+      }
+      return result
+    }
+    const failed = (err: unknown): never => {
+      try {
+        onError(err)
+      } catch (e) {
+        fail(e)
+      }
+      throw err
+    }
     // The reader is created per `getReader()` call and handed straight to the
     // caller, so it needs no detacher: it dies with the caller, and after
     // uninstall the observer is null and every emit is a no-op.
-    r.read = (...args: unknown[]) =>
-      origRead(...args).then(
-        (result) => {
-          try {
-            if (result.done) onDone(clock.now())
-            else onValue(result.value, clock.now())
-          } catch (err) {
-            fail(err)
-          }
-          return result
-        },
-        (err: unknown) => {
-          try {
-            onError(err)
-          } catch (e) {
-            fail(e)
-          }
-          throw err
-        },
-      )
+    r.read = (...args: unknown[]) => origRead(...args).then(settled, failed)
     // A page that cancels its reader is done with the stream — it sends
     // STOP_SENDING and never reads to `done`, so without this the stream's
     // per-stream state would be held until the session ended.
@@ -1438,6 +1444,7 @@ export function installWebTransportHook(
     get installed() {
       return live
     },
+    clock,
     setObserver(next: TransportObserver | null): void {
       if (!live) return
       current = next

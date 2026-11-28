@@ -32,6 +32,7 @@ import {
   MQ1114,
   MQ1115,
   MQ1116,
+  MQ1117,
 } from '../codes.js'
 import { sha256Hex } from '../envelope/sha256.js'
 import {
@@ -263,19 +264,25 @@ function triggersOf(v: unknown, report: (p: ConfigProblem) => void): TriggerConf
   }
   const t = v as Record<string, unknown>
   const out: {
-    stall?: { readonly afterMs: number }
-    cadence?: { readonly multiple: number; readonly minSamples: number }
+    gap?: { readonly afterMs: number }
+    cadence?: { readonly multiple: number; readonly minSamples: number; readonly minGapMs?: number }
+    player?: Record<string, never>
   } = {}
 
-  if (t.stall !== undefined) {
-    const s = (typeof t.stall === 'object' && t.stall !== null ? t.stall : {}) as {
-      afterMs?: unknown
-    }
-    out.stall = {
+  // `stall` is another name for `gap`; given both, `gap` wins.
+  let gapKey: 'gap' | 'stall' | undefined
+  if (t.gap !== undefined) {
+    gapKey = 'gap'
+    if (t.stall !== undefined) report({ key: 'flightRecorder.triggers.stall', code: MQ1117 })
+  } else if (t.stall !== undefined) gapKey = 'stall'
+  if (gapKey !== undefined) {
+    const g = t[gapKey]
+    const s = (typeof g === 'object' && g !== null ? g : {}) as { afterMs?: unknown }
+    out.gap = {
       afterMs: posInt(
         s.afterMs,
         TRIGGER_DEFAULTS.stallAfterMs,
-        'flightRecorder.triggers.stall.afterMs',
+        `flightRecorder.triggers.${gapKey}.afterMs`,
         report,
       ),
     }
@@ -284,7 +291,12 @@ function triggersOf(v: unknown, report: (p: ConfigProblem) => void): TriggerConf
     const c = (typeof t.cadence === 'object' && t.cadence !== null ? t.cadence : {}) as {
       multiple?: unknown
       minSamples?: unknown
+      minGapMs?: unknown
     }
+    const minGapMs =
+      c.minGapMs === undefined
+        ? undefined
+        : posInt(c.minGapMs, 0, 'flightRecorder.triggers.cadence.minGapMs', report, 0)
     out.cadence = {
       multiple: posInt(
         c.multiple,
@@ -298,10 +310,16 @@ function triggersOf(v: unknown, report: (p: ConfigProblem) => void): TriggerConf
         'flightRecorder.triggers.cadence.minSamples',
         report,
       ),
+      ...(minGapMs !== undefined && minGapMs > 0 ? { minGapMs } : {}),
     }
   }
+  if (t.player !== undefined) {
+    if (typeof t.player === 'object' && t.player !== null && !Array.isArray(t.player)) {
+      out.player = {}
+    } else report({ key: 'flightRecorder.triggers.player', code: MQ1104 })
+  }
   for (const k of Object.keys(t)) {
-    if (k !== 'stall' && k !== 'cadence') {
+    if (k !== 'gap' && k !== 'stall' && k !== 'cadence' && k !== 'player') {
       report({ key: `flightRecorder.triggers.${k}`, code: MQ1109 })
     }
   }

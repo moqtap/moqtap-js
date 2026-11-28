@@ -92,12 +92,18 @@ export function encodeColumnar(rows: readonly ObjectTiming[], originMono: Mono =
   const bytes: number[] = new Array(n)
   const deliveryMs: number[] = new Array(n)
 
+  const keys = new Map<BucketKey, string>()
   for (let i = 0; i < n; i++) {
     const r = rows[i] as ObjectTiming
     // The one place a bucket key is stringified for the wire. `bucketKeyString`
     // is shared with the rollup's rows and the `hdr` records on purpose: the
     // three must agree byte for byte or ingest re-splits one track into several.
-    key[i] = bucketKeyString(r.key)
+    let k = keys.get(r.key)
+    if (k === undefined) {
+      k = bucketKeyString(r.key)
+      keys.set(r.key, k)
+    }
+    key[i] = k
     at[i] = roundMs(r.at - originMono)
     group[i] = r.groupId.toString()
     object[i] = r.objectId.toString()

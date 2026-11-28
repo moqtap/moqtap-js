@@ -53,7 +53,7 @@
     },
     "packages/monitor-browser": {
       "name": "@moqtap/monitor-browser",
-      "version": "0.14.0",
+      "version": "0.15.0",
       "dependencies": {
         "@moqtap/codec": "^0.17.1",
       },

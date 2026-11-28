@@ -16,13 +16,14 @@
  * would open a window on every session start — the one moment every session has
  * in common.
  *
- * ── Why a stall needs a steady track, and a live one.
+ * ── Why a gap needs a steady track, and a live one.
  *
- * A gap means "stalled" only on a track that was flowing faster than the gap.
- * A catalog that published once, a finished FETCH, the rendition an ABR switch
+ * The `gap` trigger (`stall` on its records) sees delivery, not playback: the
+ * player's buffer may play through a gap. A gap counts only on a track that was
+ * flowing faster than the gap. A catalog that published once, a finished FETCH, the rendition an ABR switch
  * just left and every track of a closed connection all go quiet for good, and
  * each of them would otherwise open a capture window, which counts toward
- * recording minutes, on the next tick. So the stall trigger waits for the same
+ * recording minutes, on the next tick. So the gap trigger waits for the same
  * warm-up as the cadence trigger, and for a median shorter than `afterMs`; and
  * a track whose subscription, fetch or connection has ended is forgotten (see
  * {@link TriggerEngineOptions.liveness}). A track no observed request stands
@@ -41,6 +42,7 @@ import {
   bucketKeyString,
   type Mono,
   type ObjectSample,
+  type PlayerStall,
   type TrackLiveness,
   type TriggerConfig,
   type TriggerKind,
@@ -52,6 +54,10 @@ export interface TriggerEvent {
   readonly atMono: Mono
   /** Absent only for a trigger with no track of its own. */
   readonly key?: BucketKey
+  /** The connection to dump, for a `player` fire, which dumps each one. */
+  readonly conn?: string
+  /** What the player reported, on a `player` fire. */
+  readonly stall?: PlayerStall
   /**
    * Why it fired, in words, with the numbers that decided it. Reaches the
    * operator through `EscalationRecord.by`; no window opens without one.
@@ -104,7 +110,7 @@ export const DEFAULT_TRIGGER_COOLDOWN_MS = 30_000
 export const DEFAULT_MAX_TRACKED = 1024
 
 /**
- * Inter-arrival samples a track needs before the stall trigger may fire on it,
+ * Inter-arrival samples a track needs before the gap trigger may fire on it,
  * when no `cadence.minSamples` is configured. The same figure as the cadence
  * trigger's default warm-up, for the same reason: one sample is not a cadence.
  */
@@ -122,11 +128,11 @@ export interface TriggerEngineOptions {
    */
   readonly liveness?: (k: BucketKey) => TrackLiveness
   /**
-   * Whether a window opened against this track now would have a dump behind
-   * it. When it says no, the fire is dropped before it counts, latches or
-   * starts a cooldown. Absent, every fire can.
+   * Whether a window opened now would have a dump behind it: for this track,
+   * or, with no track (a `player` fire), for any connection. When it says no, the fire is dropped before it counts, latches or starts a
+   * cooldown. Absent, every fire can.
    */
-  readonly canFire?: (k: BucketKey) => boolean
+  readonly canFire?: (k: BucketKey | undefined) => boolean
   readonly onFire: (e: TriggerEvent) => void
   /** See {@link DEFAULT_TRIGGER_COOLDOWN_MS}. `0` disables rate limiting. */
   readonly cooldownMs?: number
@@ -152,7 +158,7 @@ export class TriggerEngine {
   private readonly config: TriggerConfig
   private readonly medians: MedianSource
   private readonly liveness: ((k: BucketKey) => TrackLiveness) | undefined
-  private readonly canFire: ((k: BucketKey) => boolean) | undefined
+  private readonly canFire: ((k: BucketKey | undefined) => boolean) | undefined
   private readonly onFire: (e: TriggerEvent) => void
   private readonly cooldownMs: number
   private readonly maxTracked: number
@@ -202,7 +208,11 @@ export class TriggerEngine {
 
   /** True when nothing in the config can ever fire (the default). */
   get idle(): boolean {
-    return this.config.stall === undefined && this.config.cadence === undefined
+    return (
+      this.config.gap === undefined &&
+      this.config.cadence === undefined &&
+      this.config.player === undefined
+    )
   }
 
   /**
@@ -226,7 +236,7 @@ export class TriggerEngine {
    * engine holds no per-object history of its own.
    */
   onObject(s: ObjectSample): void {
-    if (this.config.stall === undefined && this.config.cadence === undefined) return
+    if (this.config.gap === undefined && this.config.cadence === undefined) return
     const st = this.stateFor(s.key, s.at)
     if (st === undefined) return
 
@@ -257,7 +267,7 @@ export class TriggerEngine {
    * live one.
    */
   tick(nowMono: Mono): void {
-    if (this.config.stall === undefined && this.config.cadence === undefined) return
+    if (this.config.gap === undefined && this.config.cadence === undefined) return
     for (const [id, st] of this.tracks) {
       const live = this.liveness?.(st.key) ?? 'open'
       if (live === 'ended') {
@@ -270,6 +280,28 @@ export class TriggerEngine {
       const v = this.verdict(st.key, gap)
       if (v !== undefined) this.fire(v.kind, st, nowMono, describeGap(v, gap))
     }
+  }
+
+  /**
+   * The application reported a stall: fire a `player` dump, subject to the
+   * session-wide cooldown. Needs `triggers.player`.
+   */
+  player(atMono: Mono, stall?: PlayerStall): void {
+    if (this.config.player === undefined) return
+    if (this.cooldownMs > 0 && atMono - this.lastFireAt < this.cooldownMs) {
+      this.suppressed++
+      return
+    }
+    if (this.canFire !== undefined && !this.canFire(undefined)) return
+    this.lastFireAt = atMono
+    this.fires++
+    const detail = stall?.reason !== undefined ? `player: ${stall.reason}` : 'player'
+    this.onFire({
+      kind: 'player',
+      atMono,
+      detail,
+      ...(stall !== undefined ? { stall } : {}),
+    })
   }
 
   /** Drop all gap state. Called when the recorder is disarmed or the session ends. */
@@ -294,15 +326,16 @@ export class TriggerEngine {
     const cadence = this.config.cadence
     if (cadence !== undefined && this.warm(k)) {
       // `warm()` has already established the median is defined and positive.
-      const threshold = (this.medians.medianFor(k) as number) * cadence.multiple
+      const threshold = Math.max(
+        (this.medians.medianFor(k) as number) * cadence.multiple,
+        cadence.minGapMs ?? 0,
+      )
       if (gap >= threshold) best = { kind: 'cadence', threshold }
     }
 
-    const stall = this.config.stall
-    if (stall !== undefined && gap >= stall.afterMs && this.steady(k, stall.afterMs)) {
-      if (best === undefined || stall.afterMs < best.threshold) {
-        best = { kind: 'stall', threshold: stall.afterMs }
-      }
+    const after = this.config.gap?.afterMs
+    if (after !== undefined && gap >= after && this.steady(k, after)) {
+      if (best === undefined || after < best.threshold) best = { kind: 'stall', threshold: after }
     }
 
     return best
@@ -377,5 +410,5 @@ function describeGap(v: Verdict, gap: number): string {
   const t = Math.round(v.threshold)
   return v.kind === 'cadence'
     ? `gap ${g}ms >= ${t}ms (multiple of the track's own median)`
-    : `gap ${g}ms >= stall.afterMs ${t}ms`
+    : `gap ${g}ms >= gap.afterMs ${t}ms`
 }

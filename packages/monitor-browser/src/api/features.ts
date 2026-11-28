@@ -29,12 +29,14 @@ import type {
   ClockAnchor,
   ClockSource,
   DetailLevel,
+  Direction,
   DraftAdapter,
   EnvelopeRecord,
   FlightRecord,
   LinkRecord,
   Mono,
   ObjectSample,
+  PlayerStall,
   RecordSink,
   ResolvedConfig,
   TrackKeyResolver,
@@ -79,6 +81,15 @@ export interface Ring {
   readonly evictedBytes: number
   reserve(): void
   push(e: Omit<RingEntry, 'seq'>): void
+  /** {@link push} without the entry object. */
+  pushParts(
+    sessionId: string,
+    streamId: number,
+    dir: Direction,
+    control: boolean,
+    atMono: Mono,
+    data: Uint8Array,
+  ): void
   snapshot(): RingEntry[]
   clear(): void
 }
@@ -102,8 +113,8 @@ export interface RecorderDeps {
   readonly medianSamplesFor: (k: BucketKey) => number
   /** See {@link import('../recorder/triggers.js').TriggerEngineOptions.liveness}. */
   readonly liveness: (k: BucketKey) => TrackLiveness
-  /** A window opened against this track now would have a dump behind it. */
-  readonly canFire: (k: BucketKey) => boolean
+  /** A window opened now would have a dump behind it: for this track, or, with none, for any connection. */
+  readonly canFire: (k: BucketKey | undefined) => boolean
   readonly onFire: (e: TriggerEvent) => void
   readonly onError: (err: unknown) => void
 }
@@ -115,6 +126,8 @@ export interface RealmRecorder {
   disarm(): void
   tick(now: Mono): void
   onObject(s: ObjectSample): void
+  /** The application reported a stall at `now`. */
+  player(now: Mono, stall?: PlayerStall): void
   fire(e: TriggerEvent): void
 }
 

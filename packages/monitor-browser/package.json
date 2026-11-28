@@ -1,6 +1,6 @@
 {
   "name": "@moqtap/monitor-browser",
-  "version": "0.14.0",
+  "version": "0.15.0",
   "description": "MoQT browser monitor — dormant WebTransport hook, counting decoder, and metered upload envelope",
   "type": "module",
   "license": "FSL-1.1-MIT",
@@ -799,7 +799,8 @@
     "smoke": "bun run scripts/smoke.ts",
     "codes": "bun run scripts/error-codes.ts",
     "fixtures": "bun run scripts/sync-fixtures.ts",
-    "bench": "bun run scripts/bench-runs.ts"
+    "bench": "bun run scripts/bench-runs.ts",
+    "bench:worker": "bun build scripts/bench-worker.ts --target=node --outfile=node_modules/.cache/bench-worker.mjs && node --expose-gc node_modules/.cache/bench-worker.mjs"
   },
   "dependencies": {
     "@moqtap/codec": "^0.17.1"

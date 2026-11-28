@@ -16,6 +16,7 @@ import type {
   BucketKey,
   DetailLevel,
   Mono,
+  PlayerStall,
   RollupRecord,
   SupportedDraft,
   TriggerKind,
@@ -30,7 +31,7 @@ export const HANDSHAKE = '__moqtap_collector__'
  * from another release stays unlinked and the page reports the link as
  * `timeout` rather than mixing two record formats in one session.
  */
-export const LINK_VERSION = 7
+export const LINK_VERSION = 8
 
 /**
  * How often a probe hands its records to the page, in ms. Fixed rather than
@@ -201,6 +202,8 @@ export type PageMessage =
     }
   /** Context for connections opened from now on. */
   | { readonly t: 'context'; readonly contentId: string }
+  /** The page's `escalate()` asked for a dump: fire this probe's recorder as `player`. */
+  | { readonly t: 'dump'; readonly stall?: PlayerStall }
 
 /** A message in the link's namespace, or `null`. */
 export function linkMessage(data: unknown): (Record<string, unknown> & { t: string }) | null {

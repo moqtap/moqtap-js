@@ -38,8 +38,10 @@ import {
   type FlightRecorderConfig,
   type Limits,
   type MetricsConfig,
+  type PlayerStall,
   type PrivacyConfig,
   type ResolvedConfig,
+  type TriggerConfig,
   type UploadConfig,
 } from '../types.js'
 
@@ -61,6 +63,28 @@ export function isElevated(l: DetailLevel): boolean {
 }
 
 export const BASELINE: DetailLevel = 'baseline'
+
+/** The longest {@link PlayerStall.reason} a dump carries, in characters. */
+export const PLAYER_REASON_MAX = 64
+
+/**
+ * What a caller passed as `stall`, as a dump carries it: a finite
+ * `bufferAheadS` to the millisecond, a string `reason` cut to
+ * {@link PLAYER_REASON_MAX} without splitting a surrogate pair, and nothing else.
+ */
+export function playerStall(v: unknown): PlayerStall | undefined {
+  if (typeof v !== 'object' || v === null) return undefined
+  const { bufferAheadS: b, reason: r } = v as Record<string, unknown>
+  const out: { bufferAheadS?: number; reason?: string } = {}
+  if (typeof b === 'number' && Number.isFinite(b)) out.bufferAheadS = Math.round(b * 1000) / 1000
+  if (typeof r === 'string') {
+    let cut = r.slice(0, PLAYER_REASON_MAX)
+    const last = cut.charCodeAt(cut.length - 1)
+    if (cut.length < r.length && last >= 0xd800 && last <= 0xdbff) cut = cut.slice(0, -1)
+    out.reason = cut
+  }
+  return out
+}
 
 /* ── limits ──────────────────────────────────────────────────────────────── */
 
@@ -162,6 +186,11 @@ export const TRIGGER_DEFAULTS = /*#__PURE__*/ Object.freeze({
   /** The cadence trigger needs a warm-up. Guess, pending field data. */
   cadenceMinSamples: 20,
 })
+
+/** Whether any trigger is configured, so the ring is filled. */
+export function triggersArmed(t: TriggerConfig): boolean {
+  return t.gap !== undefined || t.cadence !== undefined || t.player !== undefined
+}
 
 /* ── the whole resolved config ───────────────────────────────────────────── */
 

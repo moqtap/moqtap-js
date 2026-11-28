@@ -100,8 +100,20 @@ instead, and Insight may ask for that too.
 
 The flight recorder uses memory (`depth`, 32 MB by default) only when a trigger
 is set, in each page or worker that opens a WebTransport. A page that only
-links workers uses none. Its triggers are `stall` and `cadence`, both off
-unless listed.
+links workers uses none. Its triggers are `player`, `cadence` and `gap`, all
+off unless listed:
+
+- `player: {}` lets `escalate(level, reason, { dump: true, stall })` dump the
+  recorder of the page and of every linked worker, one `flight` record per
+  open connection with trigger `player` and the `stall` you passed
+  (`bufferAheadS`, and `reason` cut to 64 characters).
+- `cadence` fires on a gap of `multiple` × the track's median gap, and no
+  less than `minGapMs` when that is set.
+- `gap` fires after `afterMs` with no object on a steady track. It measures
+  delivery, not playback. `stall` is another name for it; given both,
+  `gap` is used and `MQ1117` reported. Records name it `stall`.
+
+Every dump counts toward one 30 s cooldown per page or worker.
 
 `context.tags` labels the session with up to 16 pairs of your own, such as
 `{ experiment: 'abr-b' }`; a key is 1 to 32 characters and a value 1 to 128.
@@ -215,6 +227,9 @@ vitals.observe('decodeMs', frame.decodeDuration)
 vitals.escalate('headers+sizes', 'user reported a stall')
 vitals.resolve() // safe with nothing open, and safe to call twice
 
+// The player stalled: raise detail and dump the flight recorder.
+vitals.escalate('headers', 'rebuffer', { dump: true, stall: { bufferAheadS: 0.2 } })
+
 // Connections opened from now on carry this content id. The user and tags
 // apply from now on too; tags add to the session's.
 vitals.setContext({
@@ -243,10 +258,10 @@ nothing else. Pick the entry that matches your player:
 
 | Import                                 | Drafts | Features  | Gzipped      |
 | -------------------------------------- | ------ | --------- | ------------ |
-| `@moqtap/monitor-browser`              | all    | all       | 90.1 KB      |
-| `@moqtap/monitor-browser/draftNN`      | one    | all       | 67.1–71.2 KB |
-| `@moqtap/monitor-browser/draftNN/thin` | one    | none      | 54.4–58.5 KB |
-| `compose({ features: [workers] })`     | none   | `workers` | 29.3 KB      |
+| `@moqtap/monitor-browser`              | all    | all       | 91.2 KB      |
+| `@moqtap/monitor-browser/draftNN`      | one    | all       | 68.2–72.3 KB |
+| `@moqtap/monitor-browser/draftNN/thin` | one    | none      | 55.0–59.1 KB |
+| `compose({ features: [workers] })`     | none   | `workers` | 29.7 KB      |
 
 ```typescript
 import { init } from '@moqtap/monitor-browser/draft14'
@@ -261,7 +276,7 @@ The features:
 
 - `workers`: `linkWorker()`. See [Workers](#workers).
 - `escalation`: `escalate()`, and a `detail` above `baseline`.
-- `flightRecorder`: the `stall` and `cadence` triggers. In the page it needs
+- `flightRecorder`: the triggers and the dumps they fire. In the page it needs
   `escalation` as well.
 - `customMetrics`: `defineMetric()` and `observe()`.
 - `persistence`: stores each upload in IndexedDB until ingest accepts it, so
@@ -345,6 +360,7 @@ session, and calls made before the worker is linked are kept until it is. As
 in the page, those made before a session begins are not recorded; a
 `WebTransport` the worker constructs begins one. All configuration comes from
 the page's `init()`. `ids()` answers with the page's ids once linked.
+`escalate(..., { dump: true })` in a worker dumps only that worker's recorder.
 
 If the worker also runs an RPC library such as Comlink on its global, give the
 link its own channel so neither side sees the other's messages:
@@ -376,9 +392,9 @@ storage and session:
 
 | Import                                        | Drafts | Flight recorder | Gzipped      |
 | --------------------------------------------- | ------ | --------------- | ------------ |
-| `@moqtap/monitor-browser/worker`              | all    | yes             | 62.5 KB      |
-| `@moqtap/monitor-browser/draftNN/worker`      | one    | yes             | 39.7–43.8 KB |
-| `@moqtap/monitor-browser/draftNN/thin/worker` | one    | no              | 35.2–39.3 KB |
+| `@moqtap/monitor-browser/worker`              | all    | yes             | 63.5 KB      |
+| `@moqtap/monitor-browser/draftNN/worker`      | one    | yes             | 40.7–44.8 KB |
+| `@moqtap/monitor-browser/draftNN/thin/worker` | one    | no              | 35.8–39.9 KB |
 
 When every connection lives in the worker, pair one of these with a page that
 imports no draft, as in [Compose your own](#compose-your-own). Like every

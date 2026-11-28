@@ -165,6 +165,66 @@ class Sink implements RecordSink {
 /* ── the walk ────────────────────────────────────────────────────────────── */
 
 describe('replayWindow recovers per-object timings from raw bytes', () => {
+  it('walks a stream the same however it was cut into chunks', () => {
+    // A 300-byte property block: longer than the first copy a straddling header is read from.
+    const props = encodeSubgroupStream({
+      type: 'subgroup',
+      headerType: 0x11,
+      trackAlias: 5n,
+      groupId: 9n,
+      subgroupId: 0n,
+      publisherPriority: 128,
+      objects: [
+        { ...objectPayload({ id: 0n, bytes: 70 }), extensionData: filled(300) },
+        objectPayload({ id: 1n, status: 3n }),
+        objectPayload({ id: 2n, bytes: 1 }),
+        objectPayload({ id: 3n, bytes: 500 }),
+      ],
+    })
+    const streams = [
+      props,
+      subgroupBytes(7n, 3n, [
+        { id: 0n, bytes: 100 },
+        { id: 1n, status: 3n },
+        { id: 4n, bytes: 3 },
+        { id: 5n, bytes: 900 },
+      ]),
+      fetchBytes(2n, [
+        { group: 1n, id: 0n, bytes: 30 },
+        { group: 1n, id: 1n, bytes: 5, flags: 0x04 },
+        { group: 2n, id: 0n, bytes: 70 },
+      ]),
+    ]
+    const walk = (size: number) => {
+      const ring = ringOf()
+      // The last stream stops inside its last object.
+      const cut = streams.map((b, i) =>
+        i === streams.length - 1 ? b.subarray(0, b.length - 20) : b,
+      )
+      for (let at = 0; ; at += size) {
+        let any = false
+        cut.forEach((b, i) => {
+          const part = b.subarray(at, at + size)
+          if (part.length === 0) return
+          any = true
+          ring.push({
+            sessionId: 's',
+            streamId: i,
+            dir: 'rx',
+            control: false,
+            atMono: 50,
+            data: part,
+          })
+        })
+        if (!any) break
+      }
+      return replayWindow(ring, DRAFT20_ADAPTER, WHOLE_RING)
+    }
+    const whole = walk(1 << 20)
+    expect(whole.rows.length).toBe(10)
+    for (const size of [1, 2, 3, 5, 64, 257]) expect(walk(size)).toEqual(whole)
+  })
+
   it('recovers every object, and attributes every byte on the stream', () => {
     const ring = ringOf()
     const bytes = subgroupBytes(7n, 3n, [
@@ -419,7 +479,7 @@ describe('the dump is one columnar record', () => {
 
 /* ── the recorder ────────────────────────────────────────────────────────── */
 
-const STALL_ONLY: TriggerConfig = { stall: { afterMs: 1_000 } }
+const STALL_ONLY: TriggerConfig = { gap: { afterMs: 1_000 } }
 
 function recorderOn(ring: ByteRing, sink: Sink): FlightRecorder {
   return new FlightRecorder({

@@ -19,7 +19,7 @@ import {
   LIMIT_PROVENANCE,
   levelIndex,
 } from '../../api/defaults.js'
-import { MQ1112 } from '../../codes.js'
+import { MQ1104, MQ1109, MQ1112, MQ1117 } from '../../codes.js'
 import { type CollectorConfig, DETAIL_LEVELS } from '../../types.js'
 
 const MINIMAL = { apiKey: 'pk_test', endpoint: 'https://ingest.test/v1/ingest' }
@@ -110,10 +110,9 @@ describe('automated mode ships off', () => {
   it('does not invent a trigger the customer did not name', () => {
     const c = resolveConfig({
       ...MINIMAL,
-      flightRecorder: { triggers: { stall: { afterMs: 500 } } },
+      flightRecorder: { triggers: { gap: { afterMs: 500 } } },
     })
-    expect(c.flightRecorder.triggers.stall).toEqual({ afterMs: 500 })
-    expect(c.flightRecorder.triggers.cadence).toBeUndefined()
+    expect(c.flightRecorder.triggers).toEqual({ gap: { afterMs: 500 } })
   })
 
   it('fills in the parameters of a trigger that IS named', () => {
@@ -240,5 +239,100 @@ describe('masking auth parameters is the default, not an option', () => {
     expect(DEFAULT_PROVENANCE.privacy).toMatch(/not a guess/i)
     expect(DEFAULT_PROVENANCE.privacy).toMatch(/decision/i)
     expect(DEFAULT_PROVENANCE.privacy.length).toBeGreaterThan(20)
+  })
+})
+
+describe('the gap, cadence and player triggers', () => {
+  it('reads stall as gap, and resolves to gap alone', () => {
+    const { problems, onProblem } = collect()
+    const c = resolveConfig(
+      { ...MINIMAL, flightRecorder: { triggers: { stall: { afterMs: 500 } } } },
+      { onProblem },
+    )
+    expect(c.flightRecorder.triggers).toEqual({ gap: { afterMs: 500 } })
+    expect(problems).toEqual([])
+  })
+
+  it('uses gap over stall when both are given, and reports the clash', () => {
+    const { problems, onProblem } = collect()
+    const c = resolveConfig(
+      {
+        ...MINIMAL,
+        flightRecorder: { triggers: { gap: { afterMs: 800 }, stall: { afterMs: 500 } } },
+      },
+      { onProblem },
+    )
+    expect(c.flightRecorder.triggers).toEqual({ gap: { afterMs: 800 } })
+    expect(problems.map((p) => [p.key, p.code])).toEqual([
+      ['flightRecorder.triggers.stall', MQ1117],
+    ])
+  })
+
+  it('names the alias in a problem with its parameters', () => {
+    const { problems, onProblem } = collect()
+    resolveConfig(
+      { ...MINIMAL, flightRecorder: { triggers: { stall: { afterMs: -1 } } } },
+      { onProblem },
+    )
+    expect(problems.map((p) => p.key)).toEqual(['flightRecorder.triggers.stall.afterMs'])
+  })
+
+  it('carries cadence.minGapMs only when set', () => {
+    const without = resolveConfig({
+      ...MINIMAL,
+      flightRecorder: { triggers: { cadence: { multiple: 3, minSamples: 60 } } },
+    })
+    expect(without.flightRecorder.triggers.cadence).toEqual({ multiple: 3, minSamples: 60 })
+    const withFloor = resolveConfig({
+      ...MINIMAL,
+      flightRecorder: { triggers: { cadence: { multiple: 3, minSamples: 60, minGapMs: 250 } } },
+    })
+    expect(withFloor.flightRecorder.triggers.cadence).toEqual({
+      multiple: 3,
+      minSamples: 60,
+      minGapMs: 250,
+    })
+  })
+
+  it('reports a minGapMs that is not a number at or above zero, and leaves it unset', () => {
+    const { problems, onProblem } = collect()
+    const c = resolveConfig(
+      {
+        ...MINIMAL,
+        flightRecorder: {
+          triggers: { cadence: { multiple: 3, minSamples: 60, minGapMs: -5 } },
+        },
+      },
+      { onProblem },
+    )
+    expect(c.flightRecorder.triggers.cadence?.minGapMs).toBeUndefined()
+    expect(problems.map((p) => p.key)).toEqual(['flightRecorder.triggers.cadence.minGapMs'])
+  })
+
+  it('arms player from an object, and reports anything else', () => {
+    expect(
+      resolveConfig({ ...MINIMAL, flightRecorder: { triggers: { player: {} } } }).flightRecorder
+        .triggers,
+    ).toEqual({ player: {} })
+    const { problems, onProblem } = collect()
+    const c = resolveConfig(
+      { ...MINIMAL, flightRecorder: { triggers: { player: true as never } } },
+      { onProblem },
+    )
+    expect(c.flightRecorder.triggers).toEqual({})
+    expect(problems.map((p) => [p.key, p.code])).toEqual([
+      ['flightRecorder.triggers.player', MQ1104],
+    ])
+  })
+
+  it('still reports an unknown kind', () => {
+    const { problems, onProblem } = collect()
+    resolveConfig(
+      { ...MINIMAL, flightRecorder: { triggers: { rebuffer: {} } as never } },
+      { onProblem },
+    )
+    expect(problems.map((p) => [p.key, p.code])).toEqual([
+      ['flightRecorder.triggers.rebuffer', MQ1109],
+    ])
   })
 })

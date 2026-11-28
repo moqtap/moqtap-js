@@ -760,8 +760,12 @@ export class RunRecorder {
         const at = quantum(r, r.times[k - 1] as number)
         z.cols +=
           zig(quantum(r, r.times[k] as number) - at) + zig(quantum(r, r.ends[k - 1] as number) - at)
-        const d = (r.ids?.[k] ?? r.o0 + BigInt(k)) - (r.ids?.[k - 1] ?? r.o0 + BigInt(k - 1))
-        z.ids += r.path === 'datagram' ? zig(d) : leb(d - 1n)
+        // Without `ids` every delta is 1: `leb(0)` on a stream, `zig(1)` on datagrams, 1 byte each.
+        if (r.ids === null) z.ids += 1
+        else {
+          const d = (r.ids[k] as bigint) - (r.ids[k - 1] as bigint)
+          z.ids += r.path === 'datagram' ? zig(d) : leb(d - 1n)
+        }
       }
       const sub = r.osub?.[k]
       z.cols +=
@@ -793,15 +797,22 @@ export class RunRecorder {
   }
 }
 
-/** Bytes `LebWriter.u` writes for `v`. */
-function leb(v: number | bigint): number {
+/** Bytes `LebWriter.u` writes for `v`, an integer: one for anything under 128, a negative included. */
+export function leb(v: number | bigint): number {
+  if (v < 0x80) return 1
   let n = 1
-  for (let x = BigInt(v) >> 7n; x > 0n; x >>= 7n) n += 1
+  if (typeof v === 'number') {
+    // Exact: dividing an integer-valued double by a power of two is.
+    for (let x = Math.floor(v / 128); x > 0; x = Math.floor(x / 128)) n += 1
+  } else {
+    for (let x = v >> 7n; x > 0n; x >>= 7n) n += 1
+  }
   return n
 }
 
 /** Bytes `LebWriter.t` and `z` write for `v`, zigzagged. */
-function zig(v: number | bigint): number {
+export function zig(v: number | bigint): number {
+  if (typeof v === 'number' && Math.abs(v) <= 2 ** 52) return leb(v < 0 ? -2 * v - 1 : 2 * v)
   const b = BigInt(v)
   return leb(b < 0n ? -2n * b - 1n : 2n * b)
 }

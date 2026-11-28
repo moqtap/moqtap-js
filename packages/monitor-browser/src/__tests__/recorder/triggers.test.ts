@@ -64,7 +64,7 @@ function harness(
   cooldownMs = 0,
   maxTracked?: number,
   liveness?: (k: BucketKey) => TrackLiveness,
-  canFire?: (k: BucketKey) => boolean,
+  canFire?: (k: BucketKey | undefined) => boolean,
 ): Harness {
   const fired: TriggerEvent[] = []
   const medians = new Medians()
@@ -162,7 +162,7 @@ describe('cadence is a multiple of the track own median', () => {
 
 describe('stall', () => {
   it('fires during the silence, not when the stream recovers', () => {
-    const h = harness({ stall: { afterMs: 2_000 } })
+    const h = harness({ gap: { afterMs: 2_000 } })
     h.medians.set(VIDEO, 40, 100)
     h.engine.onObject(sample(VIDEO, 1_000))
 
@@ -180,7 +180,7 @@ describe('stall', () => {
   })
 
   it('reports the threshold that crossed first when both are configured', () => {
-    const h = harness({ stall: { afterMs: 10_000 }, cadence: { multiple: 3, minSamples: 4 } })
+    const h = harness({ gap: { afterMs: 10_000 }, cadence: { multiple: 3, minSamples: 4 } })
     h.medians.set(VIDEO, 100, 30)
     h.engine.onObject(sample(VIDEO, 0))
     // 300 ms (cadence) is crossed long before 10,000 ms (stall).
@@ -191,7 +191,7 @@ describe('stall', () => {
 
 describe('a stall needs a live track that was flowing', () => {
   const CATALOG: BucketKey = Object.freeze({ dir: 'rx', kind: 'alias', id: 0n, epoch: 0 })
-  const STALL: TriggerConfig = { stall: { afterMs: 500 }, cadence: { multiple: 2, minSamples: 20 } }
+  const STALL: TriggerConfig = { gap: { afterMs: 500 }, cadence: { multiple: 2, minSamples: 20 } }
 
   it('does not fire on a catalog that published once beside healthy video', () => {
     const h = harness(STALL)
@@ -203,7 +203,7 @@ describe('a stall needs a live track that was flowing', () => {
   })
 
   it('does not fire on a track whose own rhythm is slower than afterMs', () => {
-    const h = harness({ stall: { afterMs: 500 } })
+    const h = harness({ gap: { afterMs: 500 } })
     h.medians.set(CATALOG, 2_000, 100)
     h.engine.onObject(sample(CATALOG, 0))
     h.engine.tick(1_500)
@@ -245,7 +245,7 @@ describe('a stall needs a live track that was flowing', () => {
   })
 
   it('still fires when a live, flowing track stops', () => {
-    const h = harness({ stall: { afterMs: 500 } }, 0, undefined, () => 'open')
+    const h = harness({ gap: { afterMs: 500 } }, 0, undefined, () => 'open')
     flow(h, VIDEO, 0, 5_000, 40)
     h.engine.onObject(sample(CATALOG, 100))
     h.engine.tick(5_600)
@@ -254,7 +254,7 @@ describe('a stall needs a live track that was flowing', () => {
 
   it('does not judge a track no observed request bound by its silence', () => {
     // Its subscription may have ended where the collector could not see it.
-    const h = harness({ stall: { afterMs: 500 } }, 0, undefined, () => 'unbound')
+    const h = harness({ gap: { afterMs: 500 } }, 0, undefined, () => 'unbound')
     flow(h, VIDEO, 0, 5_000, 40)
     h.engine.tick(5_600)
     expect(h.fired).toEqual([])
@@ -269,11 +269,11 @@ describe('a fire with no dump behind it', () => {
   it('neither counts, latches nor starts the cooldown', () => {
     const blocked = new Set<BucketKey>([VIDEO])
     const h = harness(
-      { stall: { afterMs: 500 } },
+      { gap: { afterMs: 500 } },
       30_000,
       undefined,
       undefined,
-      (k) => !blocked.has(k),
+      (k) => k !== undefined && !blocked.has(k),
     )
     flow(h, VIDEO, 0, 5_000, 40)
     flow(h, AUDIO, 0, 5_200, 40)
@@ -297,7 +297,7 @@ describe('a fire with no dump behind it', () => {
 
 describe('rate limiting', () => {
   it('suppresses a second window inside the cooldown and counts it', () => {
-    const h = harness({ stall: { afterMs: 1_000 } }, 30_000)
+    const h = harness({ gap: { afterMs: 1_000 } }, 30_000)
     h.medians.set(VIDEO, 40, 100)
     h.medians.set(AUDIO, 20, 100)
     h.engine.onObject(sample(VIDEO, 0))
@@ -320,7 +320,7 @@ describe('rate limiting', () => {
 
 describe('bounded state', () => {
   it('drops the least recently active track rather than growing without bound', () => {
-    const h = harness({ stall: { afterMs: 1_000 } }, 0, 2)
+    const h = harness({ gap: { afterMs: 1_000 } }, 0, 2)
     h.engine.onObject(sample(VIDEO, 0))
     h.engine.onObject(sample(AUDIO, 10))
     expect(h.engine.trackedCount).toBe(2)
@@ -329,5 +329,90 @@ describe('bounded state', () => {
     h.engine.onObject(sample(third, 20))
     expect(h.engine.trackedCount).toBe(2)
     expect(h.engine.tracksEvicted).toBe(1)
+  })
+})
+
+describe('cadence.minGapMs is a floor under the multiple', () => {
+  it('leaves the multiple alone when absent', () => {
+    const h = harness({ cadence: { multiple: 2, minSamples: 4 } })
+    h.medians.set(VIDEO, 16, 30)
+    h.engine.onObject(sample(VIDEO, 0))
+    h.engine.onObject(sample(VIDEO, 33))
+    expect(h.fired.map((e) => e.kind)).toEqual(['cadence'])
+  })
+
+  it('fires no earlier than minGapMs on a short median', () => {
+    const h = harness({ cadence: { multiple: 3, minSamples: 4, minGapMs: 250 } })
+    h.medians.set(VIDEO, 16, 30)
+    h.engine.onObject(sample(VIDEO, 0))
+    h.engine.onObject(sample(VIDEO, 240))
+    expect(h.fired).toEqual([])
+    h.engine.onObject(sample(VIDEO, 490))
+    expect(h.fired.map((e) => [e.kind, e.detail])).toEqual([
+      ['cadence', "gap 250ms >= 250ms (multiple of the track's own median)"],
+    ])
+  })
+
+  it('leaves a longer multiple in charge', () => {
+    const h = harness({ cadence: { multiple: 3, minSamples: 4, minGapMs: 250 } })
+    h.medians.set(VIDEO, 2_000, 30)
+    h.engine.onObject(sample(VIDEO, 0))
+    h.engine.tick(5_900)
+    expect(h.fired).toEqual([])
+    h.engine.tick(6_000)
+    expect(h.fired.map((e) => e.kind)).toEqual(['cadence'])
+  })
+})
+
+describe('a player-reported stall', () => {
+  it('fires nothing without triggers.player', () => {
+    const h = harness({ gap: { afterMs: 500 } }, 30_000)
+    h.engine.player(1_000, { reason: 'rebuffer' })
+    expect(h.fired).toEqual([])
+    expect(h.engine.capturesFired).toBe(0)
+    expect(h.engine.capturesSuppressed).toBe(0)
+  })
+
+  it('fires as player with no track, carrying what the player reported', () => {
+    const h = harness({ player: {} }, 30_000)
+    expect(h.engine.idle).toBe(false)
+    h.engine.player(1_000, { bufferAheadS: 0.12, reason: 'rebuffer' })
+    expect(h.fired).toEqual([
+      {
+        kind: 'player',
+        atMono: 1_000,
+        detail: 'player: rebuffer',
+        stall: { bufferAheadS: 0.12, reason: 'rebuffer' },
+      },
+    ])
+  })
+
+  it('shares the session-wide cooldown with the track triggers', () => {
+    const h = harness({ gap: { afterMs: 500 }, player: {} }, 30_000)
+    flow(h, VIDEO, 0, 5_000, 40)
+    h.engine.tick(5_600)
+    expect(h.fired.map((e) => e.kind)).toEqual(['stall'])
+    h.engine.player(20_000)
+    expect(h.fired).toHaveLength(1)
+    expect(h.engine.capturesSuppressed).toBe(1)
+    h.engine.player(35_600)
+    expect(h.fired.map((e) => e.kind)).toEqual(['stall', 'player'])
+    // And a player fire holds off the track triggers.
+    flow(h, AUDIO, 36_000, 40_000, 40)
+    h.engine.tick(41_000)
+    expect(h.fired).toHaveLength(2)
+  })
+
+  it('neither counts nor starts the cooldown when no connection can be dumped', () => {
+    let dumpable = false
+    const h = harness({ player: {} }, 30_000, undefined, undefined, (k) =>
+      k === undefined ? dumpable : true,
+    )
+    h.engine.player(1_000)
+    expect(h.fired).toEqual([])
+    expect(h.engine.capturesFired).toBe(0)
+    dumpable = true
+    h.engine.player(2_000)
+    expect(h.fired.map((e) => e.atMono)).toEqual([2_000])
   })
 })

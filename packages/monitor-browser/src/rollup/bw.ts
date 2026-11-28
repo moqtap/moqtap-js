@@ -18,7 +18,8 @@ interface Acc {
 }
 
 export class BwCounter {
-  private acc = new Map<string, Acc>()
+  /** By `c * 2`, plus one when sent. */
+  private acc = new Map<number, Acc>()
 
   constructor(
     /** The mono origin, ms, that times are taken from: the run recorder's. */
@@ -26,7 +27,7 @@ export class BwCounter {
   ) {}
 
   private of(c: number, sent: boolean): Acc {
-    const k = sent ? `${c}:1` : `${c}:0`
+    const k = c * 2 + (sent ? 1 : 0)
     let a = this.acc.get(k)
     if (a === undefined) {
       a = { c, sent, secs: new Map(), pre: 0 }

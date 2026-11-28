@@ -59,6 +59,8 @@ export const MQ1114 = 'MQ1114'
 export const MQ1115 = 'MQ1115'
 /** `upload.timing` is neither `object` nor `group`. The default is used. */
 export const MQ1116 = 'MQ1116'
+/** `flightRecorder.triggers` names both `gap` and `stall`. `gap` is used. */
+export const MQ1117 = 'MQ1117'
 
 /* ── 2xxx — envelope ─────────────────────────────────────────────────────── */
 

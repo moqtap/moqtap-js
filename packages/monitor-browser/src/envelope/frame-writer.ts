@@ -96,8 +96,18 @@ export class FrameWriter {
    * can carry on with the frames already accumulated.
    */
   json(record: EnvelopeRecord): void {
-    const payload = ENCODER.encode(JSON.stringify(record))
-    this._frame(payload, false)
+    this.text(JSON.stringify(record))
+  }
+
+  /** One JSON frame from a record's `JSON.stringify`, encoded straight into the buffer. */
+  text(json: string): void {
+    // At most three bytes per UTF-16 unit.
+    this._reserve(PREFIX_BYTES + json.length * 3)
+    const n = ENCODER.encodeInto(json, this._buf.subarray(this._len + PREFIX_BYTES)).written
+    if (n > MAX_FRAME_BYTES) throw new RangeError(`${MQ2001}: ${n}`)
+    this._view.setUint32(this._len, n, false)
+    this._len += PREFIX_BYTES + n
+    this._frames++
   }
 
   /**

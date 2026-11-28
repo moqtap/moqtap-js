@@ -819,7 +819,7 @@ describe('worker links', () => {
     listener?.({ data: 'hello' })
     expect(sent).toEqual([])
 
-    listener?.({ data: { __moqtap_collector__: 7, t: 'hello', timeOrigin: 0 } })
+    listener?.({ data: { __moqtap_collector__: 8, t: 'hello', timeOrigin: 0 } })
     expect(sent).toHaveLength(1)
     const linked = sent[0]?.message as Record<string, unknown>
     expect(linked).toMatchObject({ t: 'linked', sessionId: 'sess-fixed', instanceId: 'inst-1' })
@@ -904,13 +904,13 @@ describe('worker links', () => {
     const c = init(base(), { ...quiet, fetchImpl: impl })
     c.linkWorker(worker)
     await settle(5)
-    listener?.({ data: { __moqtap_collector__: 7, t: 'hello', timeOrigin: 0 } })
+    listener?.({ data: { __moqtap_collector__: 8, t: 'hello', timeOrigin: 0 } })
     // Speak for the worker over the port the page handed it: it attempted a
     // connection, which begins the session, and that connection is open in
     // its last forward.
-    port?.postMessage({ __moqtap_collector__: 7, t: 'open' })
+    port?.postMessage({ __moqtap_collector__: 8, t: 'open' })
     port?.postMessage({
-      __moqtap_collector__: 7,
+      __moqtap_collector__: 8,
       t: 'fwd',
       n: 0,
       dropped: 0,
@@ -968,10 +968,10 @@ describe('a linked worker whose control plane outran it', () => {
     const c = init(base(), { ...quiet, fetchImpl: impl })
     c.linkWorker(target)
     await settle(5)
-    listener?.({ data: { __moqtap_collector__: 7, t: 'hello', timeOrigin: 0 } })
-    port?.postMessage({ __moqtap_collector__: 7, t: 'open' })
+    listener?.({ data: { __moqtap_collector__: 8, t: 'hello', timeOrigin: 0 } })
+    port?.postMessage({ __moqtap_collector__: 8, t: 'open' })
     port?.postMessage({
-      __moqtap_collector__: 7,
+      __moqtap_collector__: 8,
       t: 'overrun',
       at: 1_234,
       signal: 'control-plane rate exceeded 1/s',
@@ -1005,8 +1005,8 @@ describe('a linked worker that forwards more than the page buffers', () => {
     const c = init(base(), { ...quiet, fetchImpl: impl })
     c.linkWorker(target)
     await settle(5)
-    listener?.({ data: { __moqtap_collector__: 7, t: 'hello', timeOrigin: 0 } })
-    port?.postMessage({ __moqtap_collector__: 7, t: 'open' })
+    listener?.({ data: { __moqtap_collector__: 8, t: 'hello', timeOrigin: 0 } })
+    port?.postMessage({ __moqtap_collector__: 8, t: 'open' })
     await settle(5)
     // Ten frames parts of ~30 KB in one forward: more than the page's eight
     // thresholds of buffer before any byte seal has had a turn to run.
@@ -1017,7 +1017,7 @@ describe('a linked worker that forwards more than the page buffers', () => {
       return { frames: frames.buffer, byteLength: frames.byteLength, n: 1, cs: [-1] }
     })
     port?.postMessage({
-      __moqtap_collector__: 7,
+      __moqtap_collector__: 8,
       t: 'fwd',
       parts,
       n: parts.length,
@@ -1062,14 +1062,14 @@ describe('a linked worker that falls silent', () => {
     })
     c.linkWorker(target)
     await settle(5)
-    listener?.({ data: { __moqtap_collector__: 7, t: 'hello', timeOrigin: 0 } })
-    port?.postMessage({ __moqtap_collector__: 7, t: 'open' })
+    listener?.({ data: { __moqtap_collector__: 8, t: 'hello', timeOrigin: 0 } })
+    port?.postMessage({ __moqtap_collector__: 8, t: 'open' })
     await settle(5)
     t += 11_000
     // The heartbeat runs every 10 ms here; let one see the silence.
     await settle(10, 20)
     port?.postMessage({
-      __moqtap_collector__: 7,
+      __moqtap_collector__: 8,
       t: 'fwd',
       n: 0,
       dropped: 0,
@@ -1185,8 +1185,8 @@ describe('a linked worker that falls silent', () => {
     })
     c.linkWorker(target)
     await settle(5)
-    listener?.({ data: { __moqtap_collector__: 7, t: 'hello', timeOrigin: 0 } })
-    port?.postMessage({ __moqtap_collector__: 7, t: 'open' })
+    listener?.({ data: { __moqtap_collector__: 8, t: 'hello', timeOrigin: 0 } })
+    port?.postMessage({ __moqtap_collector__: 8, t: 'open' })
     return {
       posts,
       c,
@@ -1206,7 +1206,7 @@ describe('a linked worker that falls silent', () => {
     runs?: unknown,
   ): void {
     port?.postMessage({
-      __moqtap_collector__: 7,
+      __moqtap_collector__: 8,
       t: 'fwd',
       n: 0,
       dropped: 0,

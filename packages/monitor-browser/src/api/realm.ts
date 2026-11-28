@@ -58,12 +58,13 @@ import {
   type EnvelopeRecord,
   type ExchangeKind,
   type FlightRecord,
-  type HdrRecord,
   type InterceptedSession,
   type MarkSample,
   type Mono,
+  type ObjectHeaderFields,
   type ObjectSample,
   type ParseFailureReason,
+  type PlayerStall,
   type PressureSample,
   type Realm,
   type RecordSink,
@@ -79,7 +80,7 @@ import {
   type WebTransportOptionsInfo,
   type WriterPressure,
 } from '../types.js'
-import { levelIndex } from './defaults.js'
+import { levelIndex, triggersArmed } from './defaults.js'
 import { DORMANT_DATAGRAM_STREAM_ID, type DormantState, drainDormant } from './dormant.js'
 import { type EarlyConnection, halfOf } from './early.js'
 import type { FlightRecorderFeature, RealmRecorder, Ring } from './features.js'
@@ -126,6 +127,38 @@ export const BODY_OVERHEAD_BYTES = 4 * 1024
 /** From this level an `hdr` record carries the payload size. */
 const SIZES = levelIndex('headers+sizes')
 
+/** Written beside {@link hdrJson}'s text: a sink reads only a record's `t` and `c`, and an `hdr` has no `c`. */
+const HDR = { t: 'hdr' } as EnvelopeRecord
+
+const KEY_JSON = new WeakMap<BucketKey, string>()
+
+/**
+ * One object's `hdr` record as `JSON.stringify` writes it, `origin` the
+ * realm's and `conn` the connection id's `JSON.stringify`.
+ */
+export function hdrJson(
+  origin: Mono,
+  conn: string,
+  s: ObjectSample,
+  lvl: DetailLevel,
+  f: ObjectHeaderFields | null,
+): string {
+  let key = KEY_JSON.get(s.key)
+  if (key === undefined) {
+    key = JSON.stringify(bucketKeyWire(s.key))
+    KEY_JSON.set(s.key, key)
+  }
+  const ts = s.at - origin
+  let j = `{"t":"hdr","ts":${Number.isFinite(ts) ? ts : null},"lvl":${JSON.stringify(lvl)},"conn":${conn},"key":${key}`
+  if (s.streamId !== undefined) j += `,"streamId":${s.streamId}`
+  j += `,"group":"${s.groupId}","object":"${s.objectId}"`
+  if (s.status !== undefined) j += `,"status":${Number(s.status)}`
+  if (levelIndex(lvl) >= SIZES) j += `,"size":${s.payloadBytes}`
+  if (f !== null && f.priority >= 0) j += `,"priority":${f.priority}`
+  if (f !== null && f.subgroupId !== null) j += `,"subgroup":"${f.subgroupId}"`
+  return `${j}}`
+}
+
 /** The `sampledTypes` entry for control bytes lost before the session attached. */
 const EARLY_CONTROL = 'early-control'
 
@@ -135,6 +168,15 @@ export type RealmConfig = Pick<
   'metrics' | 'flightRecorder' | 'limits' | 'privacy' | 'upload' | 'context'
 >
 
+/**
+ * A host's buffer. `json` may be given the record's `JSON.stringify` as
+ * `text`, with a record that carries only its `t` and `c`.
+ */
+export interface HostSink extends RecordSink {
+  json(r: EnvelopeRecord, text?: string): void
+  readonly pendingBytes: number
+}
+
 /** Where a realm's records go, and who it tells about what it sees. */
 export interface RealmHost {
   /**
@@ -142,7 +184,7 @@ export interface RealmHost {
    * gate: what the buffer will cost to upload, which a host that compresses
    * before it forwards weighs below its raw size.
    */
-  readonly sink: RecordSink & { readonly pendingBytes: number }
+  readonly sink: HostSink
   /** The detail level records are stamped with. */
   level(): DetailLevel
   /** A trigger fired. Called before the flight dump, so the dump carries the raised level. */
@@ -174,8 +216,11 @@ export interface RealmHost {
   onConnGone?(c: number): void
   /** The run recorder holds as many open flows as it may: seal early. */
   onFlowsFull?(): void
-  /** A chunk was captured: the host checks its clock for a break. */
-  clockCheck?(): void
+  /**
+   * A chunk was captured: the host checks its clock for a break. `at` is the
+   * hook's stamp, read just now; absent for a chunk captured earlier.
+   */
+  clockCheck?(at?: Mono): void
 }
 
 export interface RealmOptions {
@@ -226,6 +271,8 @@ export interface ConnectionSnapshot {
 
 interface Connection {
   readonly id: string
+  /** `JSON.stringify(id)`. */
+  readonly idJson: string
   readonly c: number
   readonly session: InterceptedSession
   /** The `new WebTransport()` call, device µs on the runs' clock. */
@@ -446,9 +493,9 @@ export class RealmObserver {
           // A slice is a body's worth, so it fits every buffer and body cap
           // an ordinary seal does.
           sliceBytes: o.config.upload.byteThreshold,
-          adapter: (e) => this._connectionFor(e.key)?.adapter,
-          keys: (e) => this._connectionFor(e.key)?.keys,
-          conn: (e) => this._connectionFor(e.key)?.id ?? '',
+          adapter: (e) => this._dumped(e)?.adapter,
+          keys: (e) => this._dumped(e)?.keys,
+          conn: (e) => this._dumped(e)?.id ?? '',
           level: () => this._host.level(),
           originMono: this._origin,
           medianFor: (k) => this._rollupOwning(k)?.medianFor(k),
@@ -457,7 +504,9 @@ export class RealmObserver {
           // A window with no dump behind it spends recording minutes on
           // nothing, so none opens unless the connection the track belongs to
           // can be re-parsed.
-          canFire: (k) => !this._halted && this._owner(k)?.adapter !== undefined,
+          canFire: (k) =>
+            !this._halted &&
+            (k === undefined ? this._dumpable().length > 0 : this._owner(k)?.adapter !== undefined),
           onFire: (e) => this._onTriggerFired(e),
           onError: (err) => this._host.onError(err),
         },
@@ -506,6 +555,15 @@ export class RealmObserver {
     const open: ConnectionState[] = []
     for (const c of this._connections.values()) open.push(this._stateOf(c))
     return [...open, ...this._closed]
+  }
+
+  /**
+   * The application reported a stall: dump every open connection, as trigger
+   * kind `player`, unless the cooldown or `triggers.player` says no.
+   */
+  player(stall?: PlayerStall): void {
+    if (this._halted || !this._live) return
+    this._recorder?.player(this._o.clock.now(), stall)
   }
 
   /** Context for connections opened from now on. */
@@ -667,6 +725,7 @@ export class RealmObserver {
     const sink = forwarding(undefined as unknown as ConnectionSink)
     const c: Connection = {
       id: s.id,
+      idJson: JSON.stringify(s.id),
       c: ordinal,
       session: s,
       openUs: this._us(s.anchor.originMono),
@@ -742,7 +801,7 @@ export class RealmObserver {
 
   onStreamData(c: StreamChunk): void {
     if (this._halted) return
-    this._host.clockCheck?.()
+    this._host.clockCheck?.(this._adopting ? undefined : c.at)
     // Control bytes are deliberately NOT ringed: a token would sit in memory
     // for the life of the session.
     //
@@ -752,14 +811,7 @@ export class RealmObserver {
     // is not frame-aligned, so masking it here would mean a second
     // frame-aligned parser at the seam.
     if (this._armed() && !c.control) {
-      this._recorder?.ring.push({
-        sessionId: c.sessionId,
-        streamId: c.streamId,
-        dir: c.direction,
-        control: c.control,
-        atMono: c.at,
-        data: c.data,
-      })
+      this._recorder?.ring.pushParts(c.sessionId, c.streamId, c.direction, false, c.at, c.data)
     }
     const conn = this._connections.get(c.sessionId)
     if (conn === undefined) return
@@ -838,7 +890,7 @@ export class RealmObserver {
 
   onDatagram(c: DatagramChunk): void {
     if (this._halted) return
-    this._host.clockCheck?.()
+    this._host.clockCheck?.(c.at)
     if (this._armed()) {
       this._recorder?.ring.push({
         sessionId: c.sessionId,
@@ -1000,7 +1052,8 @@ export class RealmObserver {
     }
   }
 
-  private _writeRecord(r: EnvelopeRecord, gated = true): void {
+  /** With `text`, `r`'s `JSON.stringify`. */
+  private _writeRecord(r: EnvelopeRecord, gated = true, text?: string): void {
     if (this._halted && !this._closing) {
       this._skipRaw = true
       return
@@ -1015,7 +1068,7 @@ export class RealmObserver {
     }
     try {
       const before = this._host.sink.pendingBytes
-      this._host.sink.json(r)
+      this._host.sink.json(r, text)
       this._host.onBytes(Math.max(0, this._host.sink.pendingBytes - before))
       this._skipRaw = false
     } catch (err) {
@@ -1091,22 +1144,11 @@ export class RealmObserver {
    * not on the sample, so a baseline object never carries them.
    */
   private _writeHdr(c: Connection, s: ObjectSample, lvl: DetailLevel): void {
-    const f = c.dispatcher?.fieldsOf(s) ?? null
-    const r: HdrRecord = {
-      t: 'hdr',
-      ts: s.at - this._origin,
-      lvl,
-      conn: c.id,
-      key: bucketKeyWire(s.key),
-      ...(s.streamId !== undefined ? { streamId: s.streamId } : {}),
-      group: s.groupId.toString(),
-      object: s.objectId.toString(),
-      ...(s.status !== undefined ? { status: Number(s.status) } : {}),
-      ...(levelIndex(lvl) >= SIZES ? { size: s.payloadBytes } : {}),
-      ...(f !== null && f.priority >= 0 ? { priority: f.priority } : {}),
-      ...(f !== null && f.subgroupId !== null ? { subgroup: f.subgroupId.toString() } : {}),
-    }
-    this._writeRecord(r)
+    this._writeRecord(
+      HDR,
+      true,
+      hdrJson(this._origin, c.idJson, s, lvl, c.dispatcher?.fieldsOf(s) ?? null),
+    )
   }
 
   /** A non-droppable record, written past the halt gate. */
@@ -1369,9 +1411,7 @@ export class RealmObserver {
    * without the recorder has no ring at all.
    */
   private _armed(): boolean {
-    if (this._recorder === null) return false
-    const t = this._o.config.flightRecorder.triggers
-    return t.stall !== undefined || t.cadence !== undefined
+    return this._recorder !== null && triggersArmed(this._o.config.flightRecorder.triggers)
   }
 
   private _depthBytes(f: FlightRecorderFeature): number {
@@ -1476,7 +1516,24 @@ export class RealmObserver {
     // and "the pre-trigger dump is that window's first record". Raise first so
     // the dump is stamped at the window's level, then fire.
     this._host.onTrigger(e)
-    this._recorder?.fire(e)
+    if (e.kind !== 'player') {
+      this._recorder?.fire(e)
+      return
+    }
+    for (const c of this._dumpable()) this._recorder?.fire({ ...e, conn: c.id })
+  }
+
+  /** The connection a dump re-parses: the one it names, or the one its track belongs to. */
+  private _dumped(e: TriggerEvent): Connection | undefined {
+    return e.conn !== undefined ? this._connections.get(e.conn) : this._connectionFor(e.key)
+  }
+
+  /** The open connections a `player` dump covers: those with a draft to re-parse them with. */
+  private _dumpable(): Connection[] {
+    const out: Connection[] = []
+    for (const c of this._connections.values())
+      if (!c.closed && c.adapter !== undefined) out.push(c)
+    return out
   }
 
   /** The connection whose decoder minted `k`; the newest one with a draft when there is no key. */

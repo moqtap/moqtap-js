@@ -88,7 +88,8 @@ export class FrameBuffer implements RecordSink {
     return this._droppedRecords
   }
 
-  json(r: EnvelopeRecord): void {
+  /** With `text`, `r`'s `JSON.stringify` already written, and `r` need carry only `t` and `c`. */
+  json(r: EnvelopeRecord, text?: string): void {
     if (this._writer.byteLength >= this._maxPending()) {
       this._droppedRecords += 1
       // A `ctrl` record is meaningless without the raw frame that follows it,
@@ -101,12 +102,14 @@ export class FrameBuffer implements RecordSink {
     const c = connOf(r)
     if (c >= 0 && this._rseq !== undefined) this.beforeConn(c)
     try {
+      const json = text ?? JSON.stringify(r)
       if (this._rseq === undefined) {
-        this._writer.json(r)
+        this._writer.text(json)
         this._cs.push(c)
       } else {
         const rseq = this._rseq()
-        this._writer.json({ ...r, rseq } as EnvelopeRecord)
+        // As `{ ...r, rseq }` stringifies: `rseq` the last field.
+        this._writer.text(`${json.slice(0, -1)},"rseq":${rseq}}`)
         this._push(rseq, connRefs(c))
       }
     } catch (err) {

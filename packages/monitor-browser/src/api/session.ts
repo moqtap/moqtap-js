@@ -59,12 +59,12 @@ import type {
   EndCounters,
   EndRecord,
   EnvelopeRecord,
+  EscalateOptions,
   Identity,
   IdentRecord,
   LifeRecord,
   LinkRecord,
   Mono,
-  RecordSink,
   ResolvedConfig,
   SetupRecord,
   UploadOutcome,
@@ -72,7 +72,7 @@ import type {
 } from '../types.js'
 import { COLLECTOR_VERSION } from '../version.js'
 import { addTags, type ConfigProblem, contextText, mintId, sentActorId } from './config.js'
-import { levelIndex } from './defaults.js'
+import { levelIndex, playerStall, triggersArmed } from './defaults.js'
 import type { DormantState } from './dormant.js'
 import {
   baselineEscalation,
@@ -85,7 +85,7 @@ import {
 } from './features.js'
 import type { PageMessage } from './link.js'
 import { UsageMeter } from './meter.js'
-import type { ConnectionState, RealmObserver } from './realm.js'
+import type { ConnectionState, HostSink, RealmObserver } from './realm.js'
 import { forgetTabSession, peekTabSession, tabSession } from './tab-session.js'
 
 /** Re-exported for the public API; defined in `../version.js` so the dormant
@@ -266,7 +266,7 @@ export class CollectorRuntime {
    * record is always the first frame of its first body. A page that never
    * records anything never sends anything.
    */
-  private readonly _sink: RecordSink & { readonly pendingBytes: number }
+  private readonly _sink: HostSink
   /** Aborted at teardown: ends any upload still in flight. */
   private readonly _life = new AbortController()
 
@@ -419,10 +419,10 @@ export class CollectorRuntime {
     const weigh = (): number => this._weigh()
     // Before its session begins a runtime records nothing at all.
     this._sink = {
-      json: (r: EnvelopeRecord): void => {
+      json: (r: EnvelopeRecord, text?: string): void => {
         if (this._discarded || this._armed) return
         this._ensureSetup()
-        queue.json(r)
+        queue.json(r, text)
       },
       raw: (b: Uint8Array): void => {
         if (!this._discarded && !this._armed) queue.raw(b)
@@ -650,10 +650,18 @@ export class CollectorRuntime {
     return this._ended
   }
 
-  /** Before the session begins there is nothing to capture, and the call is dropped. */
-  escalate(level: DetailLevel, reason?: string): void {
+  /**
+   * Before the session begins there is nothing to capture, and the call is
+   * dropped. With `dump`, the page's recorder and each linked probe's fire as
+   * `player`, after the raise, so each dump carries the raised level.
+   */
+  escalate(level: DetailLevel, reason?: string, opts?: EscalateOptions): void {
     if (this._ended || this._armed) return
     this._escalation.escalate(level, reason)
+    if (opts?.dump !== true) return
+    const stall = playerStall(opts.stall)
+    this._realm?.player(stall)
+    this._broadcast(stall === undefined ? { t: 'dump' } : { t: 'dump', stall })
   }
 
   /**
@@ -1072,8 +1080,7 @@ export class CollectorRuntime {
    * when the page links workers: without them, `init()` already reported it.
    */
   private _triggersUnrunnable(): void {
-    const t = this.config.flightRecorder.triggers
-    if (t.stall === undefined && t.cadence === undefined) return
+    if (!triggersArmed(this.config.flightRecorder.triggers)) return
     if (this._build.features.workers === undefined) return
     if (this._reported.has('flightRecorder.triggers')) return
     this._reported.add('flightRecorder.triggers')

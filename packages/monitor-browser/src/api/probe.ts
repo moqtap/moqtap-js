@@ -22,8 +22,8 @@ import { BreakCheck } from '../flush/clock-sync.js'
 import { FrameBuffer, recordsIn } from '../flush/frame-buffer.js'
 import type { TriggerEvent } from '../recorder/index.js'
 import type { TransportHook } from '../transport/index.js'
-import type { ClockSource, DetailLevel, Mono, RollupRecord } from '../types.js'
-import { levelIndex } from './defaults.js'
+import type { ClockSource, DetailLevel, EscalateOptions, Mono, RollupRecord } from '../types.js'
+import { levelIndex, playerStall } from './defaults.js'
 import { armDormant, type DormantState, dormantPending } from './dormant.js'
 import { TRIGGER_CAPTURE_LEVEL } from './escalation.js'
 import type { FlightRecorderFeature } from './features.js'
@@ -83,6 +83,8 @@ export class ProbeRuntime {
   private readonly _hook: TransportHook
   private readonly _build: WorkerBuild
   private readonly _clock: ClockSource
+  /** Whether the hook stamps chunks on {@link _clock}, so a chunk's `at` is a reading of it. */
+  private readonly _hookClock: boolean
   private readonly _ports: ProbePorts
   private readonly _onError: (err: unknown) => void
   private readonly _buffer: FrameBuffer
@@ -137,7 +139,8 @@ export class ProbeRuntime {
     this._hook = hook
     this._build = build
     this._ports = ports
-    this._clock = ports.clock ?? platformClock
+    this._clock = ports.clock ?? hook.clock ?? platformClock
+    this._hookClock = this._clock === hook.clock
     this._onError = (err: unknown): void => {
       try {
         ports.onInternalError?.(err)
@@ -187,9 +190,9 @@ export class ProbeRuntime {
       host: {
         sink: {
           // A closed interval goes to the page as a record beside the frames.
-          json: (r) => {
+          json: (r, text) => {
             if (r.t === 'rollup') this._rollups.push(r)
-            else buffer.json(r)
+            else buffer.json(r, text)
           },
           raw: (b) => buffer.raw(b),
           get pendingBytes(): number {
@@ -215,7 +218,7 @@ export class ProbeRuntime {
         },
         onPressure: () => {},
         onBytes: () => {},
-        clockCheck: () => this._clockCheck(),
+        clockCheck: (at) => this._clockCheck(at),
         flush: () => this._forward(),
         dumpRoom: () => this._dumpRoom(),
         onError: this._onError,
@@ -296,8 +299,13 @@ export class ProbeRuntime {
     )
   }
 
-  escalate(level: DetailLevel, reason?: string): void {
+  /** With `dump`, the page opens the window and this probe alone dumps its recorder. */
+  escalate(level: DetailLevel, reason?: string, opts?: EscalateOptions): void {
     this._call(reason === undefined ? { t: 'escalate', level } : { t: 'escalate', level, reason })
+    if (opts?.dump !== true) return
+    // As on a trigger: the dump is stamped at the level the page is about to set.
+    if (!this._capped && levelIndex(level) > levelIndex(this._level)) this._level = level
+    this._realm?.player(playerStall(opts.stall))
   }
 
   resolve(reason?: string): void {
@@ -305,8 +313,9 @@ export class ProbeRuntime {
   }
 
   /** What was captured before a break goes to the page now, marked so it seals it. */
-  private _clockCheck(): void {
-    if (!this._breaks.check(this._clock.wall(), this._clock.now())) return
+  private _clockCheck(at?: Mono): void {
+    const mono = at !== undefined && this._hookClock ? at : this._clock.now()
+    if (!this._breaks.check(this._clock.wall(), mono)) return
     this._brk = true
     this._forward()
   }
@@ -442,6 +451,7 @@ export class ProbeRuntime {
         this._room = m.bytes
         this._unheard = this._unheard.filter((u) => u.seq > m.upTo)
       } else if (m.t === 'forward') this._forward()
+      else if (m.t === 'dump') this._realm?.player(m.stall)
       else if (m.t === 'unlinked') this._stop()
       else if (m.t === 'session') this._follow(m)
       else if (m.t === 'context') {

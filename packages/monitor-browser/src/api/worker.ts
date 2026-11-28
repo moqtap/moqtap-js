@@ -23,7 +23,7 @@
  */
 
 import { connectionIdOf } from '../transport/index.js'
-import type { DetailLevel } from '../types.js'
+import type { DetailLevel, EscalateOptions } from '../types.js'
 import { DEFAULT_LIMITS } from './defaults.js'
 import { claimDormantHook, ensureDormantHook, releaseDormantEarly } from './dormant.js'
 import { envelope, type LinkedMessage, linkMessage } from './link.js'
@@ -46,8 +46,11 @@ export interface WorkerProbe {
   annotate(name: string, data?: unknown, connectionId?: string): void
   /** Forwarded to the page. The metric must be defined on the page. */
   observe(name: string, value: number, labels?: Record<string, string>): void
-  /** Forwarded. The page owns the capture window and the budget. */
-  escalate(level: DetailLevel, reason?: string): void
+  /**
+   * Forwarded. The page owns the capture window and the budget. With
+   * `opts.dump`, this worker also dumps its own flight recorder.
+   */
+  escalate(level: DetailLevel, reason?: string, opts?: EscalateOptions): void
   /** Forwarded. Closes the page's capture window. */
   resolve(reason?: string): void
 }
@@ -175,7 +178,7 @@ export function initWorkerWith(
     connectionIdOf: (transport) => connectionIdOf(transport),
     annotate: (name, data, connectionId) => defer((p) => p.annotate(name, data, connectionId)),
     observe: (name, value, labels) => defer((p) => p.observe(name, value, labels)),
-    escalate: (level, reason) => defer((p) => p.escalate(level, reason)),
+    escalate: (level, reason, opts) => defer((p) => p.escalate(level, reason, opts)),
     resolve: (reason) => defer((p) => p.resolve(reason)),
   }
 }

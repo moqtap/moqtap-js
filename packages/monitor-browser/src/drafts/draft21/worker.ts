@@ -12,4 +12,4 @@ import { draft21 } from './decoder.js'
 
 export const initWorker = composeWorker({ drafts: [draft21], features: [flightRecorder] })
 export type { InitWorker, WorkerProbe } from '../../api/worker.js'
-export type { DetailLevel } from '../../types.js'
+export type { DetailLevel, EscalateOptions, PlayerStall } from '../../types.js'

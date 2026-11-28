@@ -1,8 +1,8 @@
 /**
- * The flight recorder: the ring of recent object data, the stall and cadence
- * triggers, and the dump a trigger fires. In the page it needs `escalation`
- * too, since a trigger opens a capture window; a worker's recorder needs only
- * this.
+ * The flight recorder: the ring of recent object data, the gap, cadence and
+ * player triggers, and the dump a trigger fires. In the page it needs
+ * `escalation` too, since a trigger opens a capture window; a worker's
+ * recorder needs only this.
  */
 
 import type { FlightRecorderFeature } from '../api/features.js'
@@ -41,6 +41,7 @@ export const flightRecorder: FlightRecorderFeature = {
       },
       tick: (now) => triggers.tick(now),
       onObject: (s) => triggers.onObject(s),
+      player: (now, stall) => triggers.player(now, stall),
       fire: (e) => recorder.fire(e),
     }
   },

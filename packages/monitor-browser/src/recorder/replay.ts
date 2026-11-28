@@ -49,6 +49,7 @@ import {
   type FlightRecord,
   type Mono,
   NEED,
+  type Need,
   newCursor,
   type ObjectCursor,
   type ObjectHeaderInfo,
@@ -194,9 +195,10 @@ export function replayWindow(
     opts?.maxObjects !== undefined && opts.maxObjects > 0 ? opts.maxObjects : DEFAULT_MAX_OBJECTS
 
   // Everything the ring holds up to the trigger, not just the reported window:
-  // see property 1 in the module header. `snapshotWindow` stops at `toMono`, so
-  // bytes that arrived after the trigger are never read.
-  const entries = ring.snapshotWindow(Number.NEGATIVE_INFINITY, window.toMono)
+  // see property 1 in the module header. `viewUntil` stops at `toMono`, so
+  // bytes that arrived after the trigger are never read. Views, not copies:
+  // nothing pushes to the ring while this runs, and no view outlives it.
+  const entries = ring.viewUntil(window.toMono)
 
   const rows: ObjectTiming[] = []
   let streamsSkipped = 0
@@ -207,7 +209,8 @@ export function replayWindow(
   // the walk on the first response — the same reason the dispatcher keys its
   // table that way. Stream ids restart at 0 on every connection, so two
   // connections' streams under one id are as unrelated as two directions.
-  const groups = new Map<string, RingEntry[]>()
+  // Keyed by stream and direction when one connection is walked, else by a string that adds the session.
+  const groups = new Map<string | number, RingEntry[]>()
   const datagrams: RingEntry[] = []
   for (const e of entries) {
     if (e.control) continue
@@ -216,7 +219,10 @@ export function replayWindow(
       datagrams.push(e)
       continue
     }
-    const slot = `${e.streamId}:${e.dir}:${e.sessionId}`
+    const slot =
+      only !== undefined
+        ? e.streamId * 2 + (e.dir === 'tx' ? 1 : 0)
+        : `${e.streamId}:${e.dir}:${e.sessionId}`
     const list = groups.get(slot)
     if (list === undefined) groups.set(slot, [e])
     else list.push(e)
@@ -336,11 +342,74 @@ interface WalkResult {
   readonly unkeyed: number
 }
 
+/** One stream's chunks, read as one byte sequence without being joined. */
 interface StreamBytes {
-  readonly bytes: Uint8Array
+  readonly chunks: readonly Uint8Array[]
   /** Start offset of each chunk. Parallel to {@link times}. */
   readonly starts: number[]
   readonly times: number[]
+  readonly length: number
+}
+
+/** A reader's result, or NEED. */
+type Read<T extends { next: number }> = T | Need
+
+/**
+ * `read` over the stream's bytes from `i`, as if they were contiguous: on
+ * the chunk holding `i`, and only when the header runs past that chunk's end,
+ * on a copy of the bytes from `i` that holds it.
+ */
+function readAt<T extends { next: number }>(
+  s: StreamBytes,
+  i: number,
+  read: (b: Uint8Array, at: number) => Read<T>,
+): Read<T> {
+  const k = chunkAt(s, i)
+  const c = s.chunks[k] as Uint8Array
+  const local = i - (s.starts[k] as number)
+  const r = read(c, local)
+  if (r !== NEED || (s.starts[k] as number) + c.length >= s.length) return shift(r, i - local)
+  let joined = join(s, k, local, STITCH_BYTES)
+  let o = read(joined, 0)
+  if (o === NEED && i + joined.length < s.length) {
+    joined = join(s, k, local, s.length - i)
+    o = read(joined, 0)
+  }
+  return shift(o, i)
+}
+
+/** Bytes a header that straddles chunks is first read from. */
+const STITCH_BYTES = 256
+
+function shift<T extends { next: number }>(r: Read<T>, by: number): Read<T> {
+  return r === NEED || by === 0 ? r : { ...r, next: r.next + by }
+}
+
+/** Up to `n` bytes of the stream from offset `local` of chunk `k`, copied. */
+function join(s: StreamBytes, k: number, local: number, n: number): Uint8Array {
+  const out = new Uint8Array(Math.min(n, s.length - (s.starts[k] as number) - local))
+  let at = 0
+  let from = local
+  for (let j = k; j < s.chunks.length && at < out.length; j++) {
+    const c = (s.chunks[j] as Uint8Array).subarray(from, from + out.length - at)
+    out.set(c, at)
+    at += c.length
+    from = 0
+  }
+  return out
+}
+
+/** The last chunk starting at or before `off`: the one holding it, empty chunks never. */
+function chunkAt(s: StreamBytes, off: number): number {
+  const starts = s.starts
+  let lo = 0
+  let hi = starts.length - 1
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1
+    if ((starts[mid] as number) <= off) lo = mid
+    else hi = mid - 1
+  }
+  return lo
 }
 
 function walkStream(
@@ -352,13 +421,13 @@ function walkStream(
 ): WalkResult {
   if (list.length === 0) return { parsed: false, unkeyed: 0 }
   const first = list[0] as RingEntry
-  const s = concat(list)
-  if (s.bytes.length === 0) return { parsed: false, unkeyed: 0 }
+  const s = chunked(list)
+  if (s.length === 0) return { parsed: false, unkeyed: 0 }
 
   // MoQT permits non-minimal varints, so a first byte is a heuristic and
   // `'unknown'` is an ordinary outcome — but a stream we cannot classify is a
   // stream we cannot walk, and guessing costs the stream.
-  const kind = a.sniff(s.bytes[0] as number)
+  const kind = a.sniff(s.chunks[chunkAt(s, 0)]?.[0] as number)
   if (kind === 'subgroup') return walkSubgroup(s, first.dir, a, keys, window, out)
   if (kind === 'fetch') return walkFetch(s, first.dir, a, keys, window, out)
   return { parsed: false, unkeyed: 0 }
@@ -372,8 +441,7 @@ function walkSubgroup(
   window: ReplayWindow,
   out: ObjectTiming[],
 ): WalkResult {
-  const b = s.bytes
-  const h = a.readSubgroupHeader(b, 0)
+  const h = readAt(s, 0, (b, at) => a.readSubgroupHeader(b, at))
   if (h === NEED || !isSubgroupHeader(h)) return { parsed: false, unkeyed: 0 }
   const key = keys.aliasKey(dir, h.trackAlias)
 
@@ -384,14 +452,14 @@ function walkSubgroup(
   let i = h.next
   let unkeyed = 0
 
-  while (i < b.length) {
-    const o = a.readSubgroupObject(b, i, h, cursor)
+  while (i < s.length) {
+    const o = readAt(s, i, (b, at) => a.readSubgroupObject(b, at, h, cursor))
     if (o === NEED || !isObjectHeader(o)) break
     // The last object of a window is routinely still arriving: its declared
     // payload runs past the bytes the ring holds. Its delivery duration is not
     // knowable, so it is not reported — and this is the expected tail of every
     // live capture, not a truncation of history.
-    if (o.next > b.length) break
+    if (o.next > s.length) break
 
     if (key !== null) {
       const at = timeAt(s, i)
@@ -427,8 +495,7 @@ function walkFetch(
   window: ReplayWindow,
   out: ObjectTiming[],
 ): WalkResult {
-  const b = s.bytes
-  const h = a.readFetchHeader(b, 0)
+  const h = readAt(s, 0, (b, at) => a.readFetchHeader(b, at))
   if (h === NEED || !isFetchHeader(h)) return { parsed: false, unkeyed: 0 }
   const key = keys.fetchKey(dir, h.requestId)
 
@@ -440,15 +507,15 @@ function walkFetch(
   let i = h.next
   let unkeyed = 0
 
-  while (i < b.length) {
+  while (i < s.length) {
     // the End-of-Range markers are gap statements, not objects: they
     // declare that a range does not exist, is unknown, or timed out. Counting
     // one as an object would inflate the dump's object count against the
     // rollup's for the same track — the two must agree. Its bytes still ride
     // along on the next real object, exactly as the counting decoder does it.
-    const o = a.readFetchObject(b, i, cursor)
+    const o = readAt(s, i, (b, at) => a.readFetchObject(b, at, cursor))
     if (o === NEED || !isObjectHeader(o)) break
-    if (o.next > b.length) break
+    if (o.next > s.length) break
 
     if (o.marker === true) {
       carriedHeaderBytes += o.headerBytes + o.payloadLength
@@ -485,21 +552,19 @@ function walkFetch(
   return { parsed: true, unkeyed }
 }
 
-function concat(list: readonly RingEntry[]): StreamBytes {
-  let total = 0
-  for (const e of list) total += e.data.length
-  const bytes = new Uint8Array(total)
+function chunked(list: readonly RingEntry[]): StreamBytes {
+  const chunks: Uint8Array[] = new Array(list.length)
   const starts: number[] = new Array(list.length)
   const times: number[] = new Array(list.length)
   let off = 0
   for (let n = 0; n < list.length; n++) {
     const e = list[n] as RingEntry
+    chunks[n] = e.data
     starts[n] = off
     times[n] = e.atMono
-    bytes.set(e.data, off)
     off += e.data.length
   }
-  return { bytes, starts, times }
+  return { chunks, starts, times, length: off }
 }
 
 /**
@@ -749,6 +814,7 @@ export class FlightRecorder {
       ts: roundMs(e.atMono - origin),
       lvl: this.o.level?.() ?? 'headers',
       trigger: e.kind,
+      ...(e.stall !== undefined ? { stall: e.stall } : {}),
       windowStart: roundMs(r.windowStart - origin),
       windowEnd: roundMs(r.windowEnd - origin),
       cols: encodeColumnar(r.rows, origin),
@@ -806,12 +872,22 @@ export function sliceDump(
   // Each column entry and its comma, as `JSON.stringify` writes them. Keys
   // and ids are ASCII strings, so characters are bytes.
   const cost = new Array<number>(n)
+  const keyCost = new Map<string, number>()
   for (let i = 0; i < n; i++) {
+    const key = c.key[i] as string
+    let k = keyCost.get(key)
+    if (k === undefined) {
+      k = JSON.stringify(key).length
+      keyCost.set(key, k)
+    }
+    // Group and object ids are decimal digits: quoted, never escaped.
     cost[i] =
-      JSON.stringify(c.key[i]).length +
+      k +
       String(c.at[i]).length +
-      JSON.stringify(c.group[i]).length +
-      JSON.stringify(c.object[i]).length +
+      (c.group[i] as string).length +
+      2 +
+      (c.object[i] as string).length +
+      2 +
       String(c.bytes[i]).length +
       String(c.deliveryMs[i]).length +
       6
@@ -877,5 +953,9 @@ export function sliceDump(
 }
 
 function enabled(c: TriggerConfig, kind: TriggerKind): boolean {
-  return kind === 'stall' ? c.stall !== undefined : c.cadence !== undefined
+  return kind === 'stall'
+    ? c.gap !== undefined
+    : kind === 'cadence'
+      ? c.cadence !== undefined
+      : c.player !== undefined
 }

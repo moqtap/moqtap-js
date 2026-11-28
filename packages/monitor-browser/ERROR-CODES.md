@@ -86,11 +86,11 @@ A draft number in `drafts` is not one this build ships an adapter for. It is dro
 
 ### `MQ1108` — flightRecorder.triggers must be an object keyed by trigger kind, not an array
 
-Triggers are an object keyed by kind, such as `{ stall: { afterMs: 2000 }, cadence: { multiple: 3 } }`, because an array cannot carry each trigger's parameters. An array is reported rather than ignored, so that a caller who wrote one is told which shape is expected.
+Triggers are an object keyed by kind, such as `{ gap: { afterMs: 2000 }, cadence: { multiple: 3 } }`, because an array cannot carry each trigger's parameters. An array is reported rather than ignored, so that a caller who wrote one is told which shape is expected.
 
 ### `MQ1109` — unknown trigger kind; ignored
 
-A key under `flightRecorder.triggers` is not `stall` or `cadence`. It is ignored. Reported because a mistyped trigger is a trigger that silently never fires, which looks identical to a trigger that never had cause to.
+A key under `flightRecorder.triggers` is not `gap`, `stall`, `cadence` or `player`. It is ignored. Reported because a mistyped trigger is a trigger that silently never fires, which looks identical to a trigger that never had cause to.
 
 ### `MQ1110` — expected an array of positive millisecond offsets
 
@@ -127,6 +127,10 @@ A supplied `sessionId` must be at most 128 UTF-8 bytes, well-formed UTF-16 (no u
 `upload.timing` must be `object` (each object's time, the default) or `group` (one time per run of objects). Anything else is reported and `object` is used.
 
 *Value carried:* the rejected value, JSON-encoded.
+
+### `MQ1117` — flightRecorder.triggers names both gap and stall; gap is used
+
+`stall` is another name for `gap`, so a config with both gives the delivery-gap trigger two settings. `gap` is used and `stall` is ignored. Remove one of them.
 
 ## 2xxx — envelope — framing, body, idempotency, gzip
 

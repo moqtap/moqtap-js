@@ -6,6 +6,30 @@ until 0.11.0, will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [0.15.0] - 2026-11-28
+
+### Changed
+
+- **Breaking:** a page and its workers must both be on 0.15.0. A 0.14.0
+  worker no longer links to a 0.15.0 page, which records it as a link
+  `timeout`. Existing configurations and records keep working.
+- The `stall` trigger is now `flightRecorder.triggers.gap`. `stall` is still
+  accepted; given both, `gap` is used and `MQ1117` is reported. Dumps and
+  escalation records still name the trigger `stall`.
+- A worker's probe spends less CPU per object, and a flight-recorder dump
+  about a sixth of the time it did. What is recorded and uploaded is unchanged.
+
+### Added
+
+- `escalate(level, reason, { dump: true, stall })`, on the page and on a
+  `WorkerProbe`, dumps the flight recorder as trigger `player`, once
+  `flightRecorder.triggers.player: {}` arms it; the dump carries the player's
+  `stall` (`bufferAheadS`, `reason`).
+- `flightRecorder.triggers.cadence.minGapMs`, a floor under the cadence
+  threshold.
+
 ## [0.14.0] - 2026-11-27
 
 ### Changed

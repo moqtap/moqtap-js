@@ -1005,12 +1005,17 @@ export interface MetricDefinition {
 export const DETAIL_LEVELS = ['baseline', 'headers', 'headers+sizes', 'headers+data'] as const
 export type DetailLevel = (typeof DETAIL_LEVELS)[number]
 
-export type TriggerKind = 'stall' | 'cadence'
+/**
+ * What fired a flight-recorder dump. `stall` is the `gap` trigger as its
+ * records name it; `player` is a dump the application asked for with
+ * `escalate(level, reason, { dump: true })`.
+ */
+export type TriggerKind = 'stall' | 'cadence' | 'player'
 
 /**
- * Flight-recorder triggers. **Absent means OFF, and both default to
- * absent**, so automated mode ships off and a fresh install can never generate
- * spend the customer did not ask for.
+ * Flight-recorder triggers. **Absent means OFF, and every trigger defaults
+ * to absent**, so automated mode ships off and a fresh install can never
+ * open a capture window nobody asked for.
  *
  * An object keyed by kind rather than a list of kinds, because a list cannot
  * carry each trigger's parameters.
@@ -1018,18 +1023,53 @@ export type TriggerKind = 'stall' | 'cadence'
  * `cadence.multiple` is a multiple of *the track's own observed median*
  * interval, not an absolute millisecond figure: `{ multiple: 3 }` fires at
  * 6,000 ms on a 2 s GOP and 750 ms on a 250 ms one, from one key, without the
- * customer knowing their own GOP length. `minSamples` is the warm-up — until
- * the median is established the trigger must not fire at all.
+ * customer knowing their own GOP length. `minSamples` is the warm-up: until
+ * the median is established the trigger must not fire at all. `minGapMs`,
+ * when set, is a floor under `multiple × median`, so a track with a short
+ * median does not fire on network jitter.
  *
- * `stall.afterMs` applies to a track that is still subscribed or fetching on an
- * open connection, once it has the same warm-up (`cadence.minSamples`, or 20
- * without one) and normally delivers objects more often than `afterMs`. Neither
- * trigger fires on the silence of a track whose subscription the collector did
- * not see, since it cannot see that subscription end either.
+ * `gap.afterMs` is a delivery gap: no object on a track for `afterMs`. It
+ * applies to a track that is still subscribed or fetching on an open
+ * connection, once it has the same warm-up (`cadence.minSamples`, or 20
+ * without one) and normally delivers objects more often than `afterMs`.
+ * Neither trigger fires on the silence of a track whose subscription the
+ * collector did not see, since it cannot see that subscription end either.
+ * `stall` is accepted as another name for `gap`; given both, `gap` is used.
+ *
+ * `player: {}` arms the ring for the dumps `escalate(level, reason, { dump:
+ * true })` asks for. It fires nothing on its own.
  */
 export interface TriggerConfig {
+  readonly gap?: { readonly afterMs: number }
+  /** @deprecated Another name for {@link gap}. A resolved config carries `gap` only. */
   readonly stall?: { readonly afterMs: number }
-  readonly cadence?: { readonly multiple: number; readonly minSamples: number }
+  readonly cadence?: {
+    readonly multiple: number
+    readonly minSamples: number
+    readonly minGapMs?: number
+  }
+  readonly player?: { readonly [k: string]: never }
+}
+
+/** What the player reported about a stall it saw, carried on the dump it asked for. */
+export interface PlayerStall {
+  /** Seconds of media buffered ahead of the playhead. */
+  readonly bufferAheadS?: number
+  /** At most 64 characters; a longer one is cut. */
+  readonly reason?: string
+}
+
+/** The third argument of `escalate()`. */
+export interface EscalateOptions {
+  /**
+   * Also dump the flight recorder as trigger kind `player`: on the page, the
+   * page's and every linked worker's; on a `WorkerProbe`, that worker's only.
+   * Needs `flightRecorder.triggers.player`. A dump is subject to the same
+   * 30 s cooldown as the other triggers.
+   */
+  readonly dump?: boolean
+  /** Carried on the dump as {@link FlightRecord.stall}. */
+  readonly stall?: PlayerStall
 }
 
 export interface FlightRecorderConfig {
@@ -1694,6 +1734,8 @@ export interface FlightRecord extends RecordBase {
   /** The connection's ordinal within the emitter: never reused, the runs' and marks' `c`. */
   readonly c?: number
   readonly trigger: TriggerKind
+  /** On a `player` dump: what the player reported. */
+  readonly stall?: PlayerStall
   readonly windowStart: Mono
   readonly windowEnd: Mono
   /** All six arrays have the same length. `key` entries are {@link bucketKeyString} output. */
