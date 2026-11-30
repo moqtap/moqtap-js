@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.1] - 2026-11-30
+
+### Fixed
+
+- The monitor no longer calls `Object.hasOwn`, which Chrome before 93 lacks.
+  On such engines, wrapping a connection's streams threw a `TypeError`.
+
 ## [0.15.0] - 2026-11-28
 
 ### Changed

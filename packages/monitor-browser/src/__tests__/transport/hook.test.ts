@@ -271,6 +271,30 @@ describe('installation', () => {
     expect(glob.WebTransport).toBe(original)
   })
 
+  it('never calls Object.hasOwn, which Chrome before 93 lacks', () => {
+    const own = Object.hasOwn
+    let calls = 0
+    Object.hasOwn = () => {
+      calls++
+      throw new TypeError('Object.hasOwn is not a function')
+    }
+    try {
+      const glob = mockGlobal()
+      const rec = recorder()
+      install(glob, rec.observer)
+      const wt = connect(glob) as unknown as {
+        incomingUnidirectionalStreams: ReadableStream<unknown>
+        datagrams: { readable: ReadableStream<Uint8Array> }
+      }
+      expect(() => wt.incomingUnidirectionalStreams.getReader().releaseLock()).not.toThrow()
+      expect(() => wt.datagrams.readable.getReader().releaseLock()).not.toThrow()
+      expect(rec.sessions).toHaveLength(1)
+      expect(calls).toBe(0)
+    } finally {
+      Object.hasOwn = own
+    }
+  })
+
   it('restores the global and is idempotent', () => {
     const glob = mockGlobal()
     const original = glob.WebTransport

@@ -1393,7 +1393,7 @@ export function installWebTransportHook(
     replacement: (...args: never[]) => unknown,
   ): void {
     const rec = obj as Record<PropertyKey, unknown>
-    const hadOwn = Object.hasOwn(obj, key)
+    const hadOwn = Object.prototype.hasOwnProperty.call(obj, key)
     const original = rec[key]
     try {
       rec[key] = replacement
