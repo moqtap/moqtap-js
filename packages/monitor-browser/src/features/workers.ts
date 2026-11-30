@@ -45,8 +45,18 @@ interface Link {
   origin: number
   /** `terminate()` was called on it: gone for good, whatever arrives after. */
   terminated: boolean
+  /** It reported an overrun after its last forward: it has nothing more to send. */
+  overran: boolean
+  /** Its hello said it answers the page's last call. */
+  answersLast: boolean
   timeout: unknown
   onHello: ((e: LinkEvent) => void) | undefined
+}
+
+/** The probes asked for their last forward that have not answered it. */
+interface LastWait {
+  readonly pending: Set<Link>
+  done(): void
 }
 
 class Links implements WorkerLinks {
@@ -54,6 +64,8 @@ class Links implements WorkerLinks {
   private _owner: LinkOwner
   private readonly _links: Link[] = []
   private _timer: unknown
+  private _last: LastWait | null = null
+  private _lastDone: Promise<void> | null = null
 
   constructor(host: LinksHost, owner: LinkOwner) {
     this._host = host
@@ -86,6 +98,8 @@ class Links implements WorkerLinks {
       closed: new Set(),
       origin: 0,
       terminated: false,
+      overran: false,
+      answersLast: false,
       timeout: undefined,
       onHello: undefined,
     }
@@ -99,6 +113,7 @@ class Links implements WorkerLinks {
     const onHello = (e: LinkEvent): void => {
       const m = linkMessage(e.data)
       if (m === null || m.t !== 'hello' || typeof m.timeOrigin !== 'number') return
+      if (link.port === null) link.answersLast = m.last === true
       this._answer(link, m.timeOrigin)
       if (m.recorder === false && link.port !== null) this._owner.recorderMissing()
     }
@@ -138,6 +153,45 @@ class Links implements WorkerLinks {
         this._host.onError(err)
       }
     }
+  }
+
+  lastForwards(ms: number): Promise<void> | null {
+    if (this._last !== null) return this._lastDone
+    const asked = this._links.filter(
+      (l) =>
+        l.port !== null && l.state === 'linked' && l.answersLast && !l.terminated && !l.overran,
+    )
+    if (asked.length === 0) return null
+    this._lastDone = new Promise<void>((resolve) => {
+      let handle: unknown
+      const wait: LastWait = {
+        pending: new Set(asked),
+        done: () => {
+          if (this._last !== wait) return
+          this._last = null
+          this._host.cancel(handle)
+          resolve()
+        },
+      }
+      this._last = wait
+      handle = this._host.timer(wait.done, ms)
+      for (const l of asked) {
+        try {
+          l.port?.postMessage(envelope<PageMessage>({ t: 'forward', last: true }))
+        } catch (err) {
+          this._host.onError(err)
+          this._answered(l)
+        }
+      }
+    })
+    return this._lastDone
+  }
+
+  /** `link` will forward nothing more before the page ends. */
+  private _answered(link: Link): void {
+    const w = this._last
+    if (w === null || !w.pending.delete(link)) return
+    if (w.pending.size === 0) w.done()
   }
 
   linked(): number {
@@ -291,6 +345,7 @@ class Links implements WorkerLinks {
           owner.trigger(m.kind, m.at, m.key)
           return
         case 'overrun':
+          link.overran = true
           owner.overrun(m.at, m.signal)
           return
       }
@@ -350,7 +405,11 @@ class Links implements WorkerLinks {
     }
     if (m.brk === true) owner.clockBreak()
     if (typeof m.seq === 'number' && m.seq > link.seq) link.seq = m.seq
-    this._tellRoom(link)
+    if (m.closing === true) {
+      link.terminated = true
+      this._workerGone(link)
+    } else this._tellRoom(link)
+    if (m.last === true) this._answered(link)
   }
 
   /**
@@ -364,12 +423,13 @@ class Links implements WorkerLinks {
   }
 
   /**
-   * The page called `terminate()`: its open connections are reported closed.
-   * What it observed after its last forward is lost, and nothing stands in for
-   * it: the runs' counters show the gap.
+   * The page called `terminate()`, or the worker `self.close()`: its open
+   * connections are reported closed. What it observed after its last forward
+   * is lost, and nothing stands in for it: the runs' counters show the gap.
    */
   private _workerGone(link: Link): void {
     const owner = this._owner
+    this._answered(link)
     if ((link.state !== 'linked' && link.state !== 'silent') || owner.ended) return
     link.state = 'gone'
     owner.writeLink(link.id, 'gone')

@@ -1,7 +1,7 @@
 ---
 title: "@moqtap/monitor-browser"
 description: Measure MoQT delivery health from real viewers' browsers. Per-track stalls, gaps, cadence and control latency, with no change to your player code.
-version: 0.15.1
+version: 0.15.2
 ---
 
 **Measure MoQT delivery health from real viewers' browsers.**
@@ -72,9 +72,9 @@ subscribe exchanges. Objects that arrived before `init()` are counted as `early.
 - **Connection**: one `WebTransport`, in the page or in a linked worker, from its construction to
   its end. A connection that fails to open is still reported, in the session its attempt began
   or joined. Its end is reported when it is known: closed by your code or the relay, failed, the
-  page unloading, or `terminate()` on the worker hosting it. `end()`, `discard()` and an overrun
-  stop recording without ending the transport, so they report no end for the connections still
-  open.
+  page unloading, or `terminate()` or `self.close()` on the worker hosting it. `end()`,
+  `discard()` and an overrun stop recording without ending the transport, so they report no end
+  for the connections still open.
 
 A page that never constructs a `WebTransport` has no session: it records, stores and uploads
 nothing, and isn't counted.
@@ -262,7 +262,8 @@ that kills its webview without a `pagehide` event should `await vitals.flush()` 
 Use `discard()` when the user withdraws consent. It deletes this session's unsent data from the
 browser, including data saved for retry, and sends nothing.
 
-`flush()` and `end()` wait at most 2 seconds for the upload (`upload.drainDeadlineMs`).
+`flush()` and `end()` wait at most 2 seconds (`upload.drainDeadlineMs`). `end()` first waits at
+most half of that for the linked workers' last records, and spends the rest on the upload.
 Anything not sent by then stays saved in the browser and is retried.
 
 All three are safe to call straight after `init()`, before its setup has finished. The request
@@ -342,7 +343,8 @@ The worker entries export `initWorker` alone, without the page side:
 | `@moqtap/monitor-browser/draftNN/worker` | one | yes |
 | `@moqtap/monitor-browser/draftNN/thin/worker` | one | no |
 
-Like every prebuilt entry, importing one wraps the worker's `WebTransport`. A worker with the
+Like every prebuilt entry, importing one wraps the worker's `WebTransport`. Once linked, the
+probe also wraps the worker's `self.close()`, to send its last records first. A worker with the
 flight recorder needs a page with `escalation`, which every page entry but `/thin` includes.
 
 ## Teardown and page lifecycle
@@ -358,11 +360,13 @@ Without any call, the collector:
 | the page enters the back/forward cache | uploads what it holds; the session goes on if the page is restored |
 | an upload fails | retries it |
 | the page closes with an upload unsent | sends it from the next page load on the same origin that constructs a `WebTransport` |
-| a linked worker is terminated | records its connections closed, with what it last reported |
+| a linked worker is terminated or calls `self.close()` | records its connections closed, with what it last reported |
 
-Terminating a worker is safe at any time. Its open connections are recorded closed at once,
-with everything measured up to that point. A worker linked over a `MessagePort` and then
-terminated is counted gone after 10 seconds.
+Terminating a worker, or its own `self.close()`, is safe at any time. Its open connections are
+recorded closed at once. `self.close()` first sends everything the worker measured; after
+`terminate()`, its control messages and connection records up to that point are kept, and up to
+the last 250 ms of its per-object timing can be lost. A worker linked over a `MessagePort` and
+then terminated is counted gone after 10 seconds.
 
 A tab killed without a `pagehide` event while visible loses at most the last 60 seconds.
 
@@ -608,13 +612,13 @@ and `gzip -9` (`bun run size` in the package):
 
 | What the browser downloads | gzipped |
 |---|---:|
-| `@moqtap/monitor-browser`: every draft, every feature | 91.2 KB |
-| `@moqtap/monitor-browser/draftNN`: one draft, every feature | 68.2–72.3 KB |
-| `@moqtap/monitor-browser/draftNN/thin`: one draft, no optional feature | 55.0–59.1 KB |
-| `compose({ features: [workers] })`: a page whose connections are in a worker | 29.7 KB |
-| `@moqtap/monitor-browser/worker`: every draft, in a worker | 63.5 KB |
-| `@moqtap/monitor-browser/draftNN/worker`: one draft, in a worker | 40.7–44.8 KB |
-| `@moqtap/monitor-browser/draftNN/thin/worker`: one draft, no flight recorder | 35.8–39.9 KB |
+| `@moqtap/monitor-browser`: every draft, every feature | 91.7 KB |
+| `@moqtap/monitor-browser/draftNN`: one draft, every feature | 68.7–72.8 KB |
+| `@moqtap/monitor-browser/draftNN/thin`: one draft, no optional feature | 55.2–59.3 KB |
+| `compose({ features: [workers] })`: a page whose connections are in a worker | 30.1 KB |
+| `@moqtap/monitor-browser/worker`: every draft, in a worker | 63.9 KB |
+| `@moqtap/monitor-browser/draftNN/worker`: one draft, in a worker | 41.0–45.1 KB |
+| `@moqtap/monitor-browser/draftNN/thin/worker`: one draft, no flight recorder | 36.1–40.1 KB |
 
 The optional features are:
 

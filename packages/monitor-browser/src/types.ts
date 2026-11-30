@@ -1176,7 +1176,8 @@ export interface UploadConfig {
   readonly timeoutMs: number
   /**
    * How long `flush()` and `end()` may spend draining the outbox before they
-   * give up and resolve anyway.
+   * give up and resolve anyway. `end()` first collects each linked worker's
+   * last records, within half of it.
    *
    * `timeoutMs` alone is not enough — `maxAttempts` requests plus backoff is far
    * past any deadline a page tearing down can wait for — so the drain carries
@@ -1505,7 +1506,8 @@ export type ConnOptions = Omit<WebTransportOptionsInfo, 'protocols'>
 /**
  * Why a connection ended, known for certain: `closed` (its `closed` resolved),
  * `failed` (`ready` or `closed` rejected), `page-end` (a `pagehide` that is
- * not persisted), `worker-gone` (the page terminated the worker hosting it).
+ * not persisted), `worker-gone` (the page terminated the worker hosting it, or
+ * the worker called `self.close()`).
  */
 export type ConnCloseCause = 'closed' | 'failed' | 'page-end' | 'worker-gone'
 

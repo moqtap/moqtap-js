@@ -541,12 +541,22 @@ async function run(seed: number, steps: number): Promise<RunResult> {
     ops.push(['end', 'unload', 'end-offline'][ending] as string)
     const endedAt = vt.now
     for (const p of live()) p.orphanedAt = endedAt
+    // `end()` waits for each live probe's last forward on the page's timers,
+    // which run on the virtual clock: it moves while the page ends.
+    const end = async (): Promise<void> => {
+      let done = false
+      const ended = page.end().finally(() => {
+        done = true
+      })
+      while (!done) await vt.advance(100)
+      await ended
+    }
     if (ending === 0) {
       offline = false
-      await page.end()
+      await end()
     } else if (ending === 2) {
       offline = true
-      await page.end()
+      await end()
     } else {
       offline = rand() < 0.5
       beaconRefused = rand() < 0.5

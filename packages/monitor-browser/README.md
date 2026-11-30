@@ -192,16 +192,16 @@ next page load starts at `detail`, or at `baseline` while detail is held.
 
 Without any call, the collector:
 
-| When                                   | It                                                                                   |
-| -------------------------------------- | ------------------------------------------------------------------------------------ |
-| a `WebTransport` is constructed        | begins a session, unless one is running                                              |
-| a connection closes                    | records why, and uploads that connection's records                                   |
-| the page is hidden                     | uploads what it holds                                                                |
-| the page closes                        | ends the page load's recording and uploads the rest                                  |
-| the page enters the back/forward cache | uploads what it holds; the session goes on if restored                               |
-| an upload fails                        | retries it                                                                           |
-| the page closes with an upload unsent  | sends it from the next page load on the same origin that constructs a `WebTransport` |
-| a linked worker is terminated          | records its connections closed, with what it last reported                           |
+| When                                                  | It                                                                                   |
+| ----------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| a `WebTransport` is constructed                       | begins a session, unless one is running                                              |
+| a connection closes                                   | records why, and uploads that connection's records                                   |
+| the page is hidden                                    | uploads what it holds                                                                |
+| the page closes                                       | ends the page load's recording and uploads the rest                                  |
+| the page enters the back/forward cache                | uploads what it holds; the session goes on if restored                               |
+| an upload fails                                       | retries it                                                                           |
+| the page closes with an upload unsent                 | sends it from the next page load on the same origin that constructs a `WebTransport` |
+| a linked worker is terminated or calls `self.close()` | records its connections closed, with what it last reported                           |
 
 A tab killed with no `pagehide` while visible loses at most the last 60 s.
 
@@ -258,10 +258,10 @@ nothing else. Pick the entry that matches your player:
 
 | Import                                 | Drafts | Features  | Gzipped      |
 | -------------------------------------- | ------ | --------- | ------------ |
-| `@moqtap/monitor-browser`              | all    | all       | 91.2 KB      |
-| `@moqtap/monitor-browser/draftNN`      | one    | all       | 68.2–72.3 KB |
-| `@moqtap/monitor-browser/draftNN/thin` | one    | none      | 55.0–59.1 KB |
-| `compose({ features: [workers] })`     | none   | `workers` | 29.7 KB      |
+| `@moqtap/monitor-browser`              | all    | all       | 91.7 KB      |
+| `@moqtap/monitor-browser/draftNN`      | one    | all       | 68.7–72.8 KB |
+| `@moqtap/monitor-browser/draftNN/thin` | one    | none      | 55.2–59.3 KB |
+| `compose({ features: [workers] })`     | none   | `workers` | 30.1 KB      |
 
 ```typescript
 import { init } from '@moqtap/monitor-browser/draft14'
@@ -375,9 +375,12 @@ const vitals = initWorker(event.data.moqtapPort)
 ```
 
 Call `linkWorker()` once per worker, including each replacement. You can
-terminate a worker at any time: its open connections are recorded closed at
-once, with everything measured up to that point. A worker linked over a
-`MessagePort` and then terminated is counted gone after 10 s.
+terminate a worker at any time, or let it call `self.close()`: its open
+connections are recorded closed at once. `self.close()` first sends everything
+the worker measured. After `terminate()`, its control messages and connection
+records up to that point are kept, and up to the last 250 ms of its per-object
+timing can be lost. A worker linked over a `MessagePort` and then terminated is
+counted gone after 10 s.
 
 A worker that never answers is reported as an unlinked worker for that link,
 and the rest of the session is unaffected. On the worker side, `vitals.linked`
@@ -392,13 +395,15 @@ storage and session:
 
 | Import                                        | Drafts | Flight recorder | Gzipped      |
 | --------------------------------------------- | ------ | --------------- | ------------ |
-| `@moqtap/monitor-browser/worker`              | all    | yes             | 63.5 KB      |
-| `@moqtap/monitor-browser/draftNN/worker`      | one    | yes             | 40.7–44.8 KB |
-| `@moqtap/monitor-browser/draftNN/thin/worker` | one    | no              | 35.8–39.9 KB |
+| `@moqtap/monitor-browser/worker`              | all    | yes             | 63.9 KB      |
+| `@moqtap/monitor-browser/draftNN/worker`      | one    | yes             | 41.0–45.1 KB |
+| `@moqtap/monitor-browser/draftNN/thin/worker` | one    | no              | 36.1–40.1 KB |
 
 When every connection lives in the worker, pair one of these with a page that
 imports no draft, as in [Compose your own](#compose-your-own). Like every
-prebuilt entry, importing one wraps the worker's `WebTransport`.
+prebuilt entry, importing one wraps the worker's `WebTransport`. Once linked,
+the probe also wraps the worker's `self.close()`, to send its last records
+first.
 
 ## Troubleshooting
 

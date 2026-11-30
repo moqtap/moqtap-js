@@ -237,6 +237,11 @@ export interface WorkerLinks {
   linked(): number
   /** Tell each probe the outbox room its flight dumps may take now. */
   tellRoom(): void
+  /**
+   * Ask every linked probe, silent ones aside, for its last forward. Resolves
+   * once each has answered or is gone, or after `ms`; `null` with none to ask.
+   */
+  lastForwards(ms: number): Promise<void> | null
   /** The session began: every link reports into `owner`, its recording runtime, from now. */
   adopt(owner: LinkOwner): void
   teardown(): void

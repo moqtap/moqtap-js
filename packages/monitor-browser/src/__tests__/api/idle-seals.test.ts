@@ -83,7 +83,8 @@ async function openPage(
   }
   const wt = new (g.WebTransport as new (u: string) => MockWebTransport)('https://relay.test/moq')
   await wt.open('moqt-20')
-  await vt.advanceTo(realm === 'worker' ? FORWARD_INTERVAL_MS : 0)
+  // A worker forwards its connection's records at once: it is ready when the page's is.
+  await vt.advanceTo(0)
   return { vt, posts, c, wt, readyAt: vt.now }
 }
 

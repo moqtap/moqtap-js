@@ -34,9 +34,10 @@ export const HANDSHAKE = '__moqtap_collector__'
 export const LINK_VERSION = 8
 
 /**
- * How often a probe hands its records to the page, in ms. Fixed rather than
- * configured: it bounds what a terminated worker can lose, and nothing about a
- * deployment changes the right answer.
+ * How often a probe hands its object timing and droppable records to the
+ * page, in ms. Fixed rather than configured: nothing about a deployment
+ * changes the right answer. Records that are never dropped, and stream
+ * resets, go at the end of the task that wrote them.
  */
 export const FORWARD_INTERVAL_MS = 250
 
@@ -135,6 +136,10 @@ export interface ForwardMessage {
   readonly closed?: readonly ConnNote[]
   /** The probe's clock broke after what this forward holds: the page seals it under the old epoch. */
   readonly brk?: true
+  /** Answers the page's `forward` with `last`: everything the probe holds is in this one. */
+  readonly last?: true
+  /** The worker called `self.close()` after this forward: its connections end with it. */
+  readonly closing?: true
 }
 
 /** Probe → page: a verb the probe forwards rather than performs. */
@@ -183,8 +188,11 @@ export type PageMessage =
    * what it forwarded after `upTo` against it.
    */
   | { readonly t: 'room'; readonly bytes: number; readonly upTo: number }
-  /** Forward now: the page is about to seal. */
-  | { readonly t: 'forward' }
+  /**
+   * Forward now: the page is about to seal. With `last`, the page is ending
+   * and waits for the forward that answers it, sent even when empty.
+   */
+  | { readonly t: 'forward'; readonly last?: true }
   /** This instance has ended. The probe stops observing. */
   | { readonly t: 'unlinked' }
   /**

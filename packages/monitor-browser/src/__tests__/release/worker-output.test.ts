@@ -57,7 +57,7 @@ describe('a worker probe on a draft-14 session', () => {
     expect(await output({ seconds: 30, level: 'headers+sizes' })).toEqual({
       records: { 'conn-open': 5, ctrl: 6, hdr: 3207, raw: 6 },
       frames: '2112e0fc0d594653',
-      rest: 'ace4f884bb277530',
+      rest: '262f597736cb13ad',
       byType: {
         'conn-open': 'ba083878bfc7fbab',
         ctrl: 'f02c5bb30a769b8b',
@@ -71,7 +71,7 @@ describe('a worker probe on a draft-14 session', () => {
     expect(await output({ seconds: 100, level: 'baseline', stallEveryMs: 30_000 })).toEqual({
       records: { 'conn-open': 5, ctrl: 6, flight: 19, hdr: 7293, raw: 6 },
       frames: '685fac2f93fbc4a2',
-      rest: 'ca45705f16961a82',
+      rest: 'c94df90be697552b',
       byType: {
         'conn-open': 'ba083878bfc7fbab',
         ctrl: 'f02c5bb30a769b8b',
@@ -86,7 +86,7 @@ describe('a worker probe on a draft-14 session', () => {
     expect(await output({ seconds: 20, level: 'headers', chunkBytes: 1024 })).toEqual({
       records: { 'conn-open': 5, ctrl: 6, hdr: 2138, raw: 6 },
       frames: 'b398d4c636d3b726',
-      rest: 'ae7270750e77b60f',
+      rest: '2abb4cf093811902',
       byType: {
         'conn-open': 'ba083878bfc7fbab',
         ctrl: 'f02c5bb30a769b8b',

@@ -303,6 +303,12 @@ export class CollectorRuntime {
 
   private _setupSent = false
   private _ended = false
+  /** `end()` under way: the one promise every call returns. */
+  private _ending: Promise<void> | null = null
+  /** An overrun is waiting for the probes' last forwards before it ends the instance. */
+  private _overran = false
+  /** The probes' last forwards, asked for once. */
+  private _lastAsk: Promise<void> | null = null
   private _discarded = false
   private _releaseLock: () => void = () => {}
   private _intervalHandle: unknown
@@ -778,21 +784,45 @@ export class CollectorRuntime {
   }
 
   /**
-   * End this instance: report its open connections closed, write `end{app}`,
-   * send everything, and restore the patched global. Before the session
-   * begins there is nothing of it to end, only earlier page loads' bodies to send.
+   * End this instance: take each linked worker's last forward, report its
+   * open connections closed, write `end{app}`, send everything, and restore
+   * the patched global. Before the session begins there is nothing of it to
+   * end, only earlier page loads' bodies to send. `upload.drainDeadlineMs`
+   * bounds the wait for the workers and the drain together, and the workers
+   * get at most half of it. Every call returns the same promise.
    */
-  async end(): Promise<void> {
-    if (this._ended) return
-    if (this._armed) {
-      this._ended = true
-      this._broadcast({ t: 'unlinked' })
-    } else {
-      this._finish('app')
-      this._seal(true)
-    }
+  end(): Promise<void> {
+    this._ending ??= this._end()
+    return this._ending
+  }
+
+  private async _end(): Promise<void> {
+    // Torn down already, by `discard()` or an unload: nothing is left to do.
+    if (this._life.signal.aborted) return
+    const deadline = this.config.upload.drainDeadlineMs
+    let drainMs = deadline
     try {
-      await this._drainUrgent()
+      // An overrun may have ended the instance already; what it left unsent
+      // still drains, and the teardown still runs.
+      if (this._armed && !this._ended) {
+        this._ended = true
+        this._broadcast({ t: 'unlinked' })
+      } else if (!this._ended) {
+        this._realm?.detach()
+        const asked = this._askLast()
+        if (asked !== null) {
+          const started = this._clock.now()
+          await asked
+          // At least 1: a deadline of 0 is no deadline at all.
+          drainMs = Math.max(1, Math.round(deadline - (this._clock.now() - started)))
+        }
+        // An overrun may have ended the instance meanwhile.
+        if (!this._ended) {
+          this._finish(this._overran ? 'overrun' : 'app')
+          this._seal(true)
+        }
+      }
+      await this._drainUrgent(drainMs)
       // Whatever is still unsent keeps its stored copy for the next page load.
       await Promise.all(this._outbox.map((c) => this._prepared.get(c)))
     } finally {
@@ -1188,11 +1218,33 @@ export class CollectorRuntime {
    * knows; the page's own is already on its realm's counters.
    */
   private _overrun(probe?: Pick<EndCounters, 'overrunAt' | 'overrunSignal'>): void {
-    if (this._ended) return
+    if (this._ended || this._overran) return
+    this._overran = true
     this._probeOverrun = probe
-    this._finish('overrun')
-    this._seal(true)
-    void this._drain()
+    const end = (): void => {
+      if (this._ended) return
+      this._finish('overrun')
+      this._seal(true)
+      void this._drain()
+    }
+    this._realm?.detach()
+    const asked = this._askLast()
+    if (asked === null) end()
+    else void asked.then(end)
+  }
+
+  /**
+   * Each linked probe's last forward, within half of `upload.drainDeadlineMs`
+   * so the drain keeps the rest; `null` with none to ask.
+   */
+  private _askLast(): Promise<void> | null {
+    if (this._lastAsk === null) {
+      const ms = Math.ceil(this.config.upload.drainDeadlineMs / 2)
+      const asked = this._links?.lastForwards(ms) ?? null
+      if (asked === null) return null
+      this._lastAsk = asked
+    }
+    return this._lastAsk
   }
 
   /* ── the interval ─────────────────────────────────────────────────────── */
@@ -1653,12 +1705,13 @@ export class CollectorRuntime {
 
   /**
    * Drain now, without pacing, and resolve when the outbox is empty, an upload
-   * has failed, or `upload.drainDeadlineMs` has passed — whichever is first.
+   * has failed, or `ms` (`upload.drainDeadlineMs` unless given) has passed —
+   * whichever is first.
    */
-  private async _drainUrgent(): Promise<void> {
+  private async _drainUrgent(ms = this.config.upload.drainDeadlineMs): Promise<void> {
     this._urgent = true
     this._wake?.()
-    const deadline = deadlineSignal(this.config.upload.drainDeadlineMs)
+    const deadline = deadlineSignal(ms)
     try {
       await new Promise<void>((resolve) => {
         deadline.signal?.addEventListener('abort', () => resolve(), { once: true })

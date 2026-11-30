@@ -3,11 +3,13 @@
  * everything to the page.
  *
  * A probe numbers, seals, stores and uploads nothing, and has no end of its
- * own. Every {@link FORWARD_INTERVAL_MS} it transfers the frames it has written
- * and the runs and marks its realm recorded to the page, so a worker
- * terminated without warning loses at most that interval. The page numbers
- * the frames as it appends them, joins each run to the one it continues, and
- * seals them in its own bodies, once.
+ * own. It transfers the frames it has written and the runs and marks its
+ * realm recorded to the page at the end of any task that wrote a record that
+ * is never dropped or saw a stream reset, and otherwise every
+ * {@link FORWARD_INTERVAL_MS}. A worker terminated without warning loses at
+ * most the object timing and droppable records of that interval. The page
+ * numbers the frames as it appends them, joins each run to the one it
+ * continues, and seals them in its own bodies, once.
  *
  * Every timestamp is written on the page's timeline from the start: the page
  * sends the offset between the two clocks with each session it records the
@@ -39,7 +41,7 @@ import {
   linkMessage,
   type PageMessage,
 } from './link.js'
-import { type RealmConfig, RealmObserver } from './realm.js'
+import { droppable, type RealmConfig, RealmObserver } from './realm.js'
 
 /** What a worker's build carries: its drafts, and the flight recorder when it has one. */
 export interface WorkerBuild {
@@ -124,6 +126,12 @@ export class ProbeRuntime {
   private readonly _breaks = new BreakCheck()
   /** A break was seen and the page not told yet. */
   private _brk = false
+  /** A forward is queued for the end of this task. */
+  private _soon = false
+  /** The worker's `close` this probe replaced, restored when it stops. */
+  private _close:
+    | { readonly g: { close?: unknown }; readonly original: unknown; readonly wrapper: unknown }
+    | undefined
 
   constructor(
     linked: LinkedMessage,
@@ -193,6 +201,7 @@ export class ProbeRuntime {
           json: (r, text) => {
             if (r.t === 'rollup') this._rollups.push(r)
             else buffer.json(r, text)
+            if (!droppable(r.t)) this._forwardSoon()
           },
           raw: (b) => buffer.raw(b),
           get pendingBytes(): number {
@@ -212,9 +221,14 @@ export class ProbeRuntime {
           this._ready = true
         },
         onConnClosed: () => this._forward(),
+        // A FIN rides the interval: a stream per object would mean a post per object.
+        onStreamEnd: (end) => {
+          if (end !== 'fin') this._forwardSoon()
+        },
+        // The forward first: the page ends on the overrun without asking this probe again.
         onOverrun: (at, signal) => {
-          this._call({ t: 'overrun', at: at - base, signal })
           this._forward()
+          this._call({ t: 'overrun', at: at - base, signal })
         },
         onPressure: () => {},
         onBytes: () => {},
@@ -262,13 +276,18 @@ export class ProbeRuntime {
 
   start(): void {
     this._port.onmessage = (e: MessageEvent) => this._fromPage(e.data)
+    this._wrapClose()
     const base = this._base
     if (base === undefined) this._arm(true)
     else this._record(base)
     const set = this._ports.setTimer ?? ((fn: () => void, d: number) => setTimeout(fn, d))
     const forward = (): void => {
       if (this._stopped) return
-      this._forward()
+      try {
+        this._forward()
+      } catch (err) {
+        this._onError(err)
+      }
       this._forwardHandle = set(forward, FORWARD_INTERVAL_MS)
     }
     this._forwardHandle = set(forward, FORWARD_INTERVAL_MS)
@@ -321,13 +340,39 @@ export class ProbeRuntime {
   }
 
   /**
+   * Forward once the task that called this has run its synchronous part. A
+   * microtask, not a timer: a worker the page terminates on a message posted
+   * in this same task has already posted the forward too.
+   */
+  private _forwardSoon(): void {
+    if (this._soon || this._stopped) return
+    this._soon = true
+    queueMicrotask(() => {
+      this._soon = false
+      try {
+        this._forward()
+      } catch (err) {
+        this._onError(err)
+      }
+    })
+  }
+
+  /**
    * Hand the page what this probe has written and recorded, or say it is
    * still here. The frames' buffers are transferred, not copied: the page's
    * main thread pays for a pointer and an append.
+   *
+   * `end` marks the forward that answers the page's last call, or the one
+   * before this worker closes itself; either is sent even when empty.
    */
-  private _forward(): void {
+  private _forward(end?: { readonly last?: true; readonly closing?: true }): void {
+    if (this._stopped) return
     const realm = this._realm
-    if (this._stopped || realm === null) return
+    if (realm === null) {
+      if (end !== undefined)
+        this._post({ t: 'fwd', n: 0, dropped: 0, ready: false, conns: [], ...end }, [])
+      return
+    }
     const now = this._clock.now()
     const taken = realm.takeRuns()
     const hasRuns =
@@ -342,6 +387,7 @@ export class ProbeRuntime {
     const shut = this._closed
     const brk = this._brk
     if (
+      end === undefined &&
       !brk &&
       !hasFrames &&
       !hasRuns &&
@@ -371,6 +417,7 @@ export class ProbeRuntime {
       conns,
       ...closed,
       ...broke,
+      ...end,
     } as const
     if (!hasFrames) {
       this._post({ ...fwd, n: 0 }, [])
@@ -450,7 +497,7 @@ export class ProbeRuntime {
       } else if (m.t === 'room') {
         this._room = m.bytes
         this._unheard = this._unheard.filter((u) => u.seq > m.upTo)
-      } else if (m.t === 'forward') this._forward()
+      } else if (m.t === 'forward') this._forward(m.last === true ? { last: true } : undefined)
       else if (m.t === 'dump') this._realm?.player(m.stall)
       else if (m.t === 'unlinked') this._stop()
       else if (m.t === 'session') this._follow(m)
@@ -479,17 +526,60 @@ export class ProbeRuntime {
     this._record(m.base)
   }
 
+  /**
+   * Replace this worker's `self.close()` with one that forwards everything
+   * first and tells the page, which ends the worker's connections at once.
+   */
+  private _wrapClose(): void {
+    const g = globalThis as { close?: unknown; window?: unknown }
+    const original = g.close
+    // A window's `close()` is not a worker's.
+    if (typeof original !== 'function' || g.window !== undefined) return
+    const closing = (): void => {
+      if (this._stopped) return
+      this._forward({ closing: true })
+      this._halt()
+    }
+    try {
+      const wrapper = function close(this: unknown, ...args: unknown[]): unknown {
+        try {
+          closing()
+        } catch {
+          // Reporting never stands between the worker and its own call.
+        }
+        return (original as (...a: unknown[]) => unknown).apply(this, args)
+      }
+      g.close = wrapper
+      this._close = { g, original, wrapper }
+    } catch (err) {
+      this._onError(err)
+    }
+  }
+
+  /** Stop forwarding: no timer runs and nothing more is posted. */
+  private _halt(): void {
+    this._stopped = true
+    const clear = this._ports.clearTimer ?? ((h: unknown) => clearTimeout(h as never))
+    if (this._forwardHandle !== undefined) clear(this._forwardHandle)
+    if (this._intervalHandle !== undefined) clear(this._intervalHandle)
+  }
+
   /** The page's instance ended: stop observing and restore this worker's global. */
   private _stop(): void {
     if (this._stopped) return
-    this._stopped = true
+    this._halt()
     this._realm?.detach()
     this._realm?.clear()
     this._rollups = []
     this._closed = []
-    const clear = this._ports.clearTimer ?? ((h: unknown) => clearTimeout(h as never))
-    if (this._forwardHandle !== undefined) clear(this._forwardHandle)
-    if (this._intervalHandle !== undefined) clear(this._intervalHandle)
+    const c = this._close
+    if (c !== undefined && c.g.close === c.wrapper) {
+      try {
+        c.g.close = c.original
+      } catch (err) {
+        this._onError(err)
+      }
+    }
     this._port.close()
     try {
       this._hook.uninstall()

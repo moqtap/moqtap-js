@@ -19,7 +19,7 @@ import { readFrames } from '../../envelope/index.js'
 import { RunRecorder } from '../../rollup/runs.js'
 import { installWebTransportHook } from '../../transport/index.js'
 import type { ClockSource, DetailLevel, EnvelopeRecord } from '../../types.js'
-import { subgroupBytes } from '../decode/vectors.js'
+import { subgroupBytes, subscribeBytes } from '../decode/vectors.js'
 import { workerBuild } from '../support/init.js'
 import { settle } from '../support/settle.js'
 import { MockWebTransport } from '../transport/mocks.js'
@@ -31,7 +31,11 @@ interface Harness {
   send(group: number, objects: number): Promise<void>
   /** As {@link send}, leaving the stream open; the result ends it with FIN. */
   sendOpen(group: number, objects: number): Promise<() => Promise<void>>
+  /** Write `frame` on a request stream the probe's worker opened. */
+  write(frame: Uint8Array): Promise<void>
   forward(): void
+  /** The page's `forward` with `last`, as `end()` sends it. */
+  last(): void
   /** The page's detail level, as the page announces it. */
   level(level: DetailLevel): void
   /** The page's next session began, its clock where this one's was. */
@@ -89,6 +93,8 @@ async function harness(
   const wt = new (realm.WebTransport as new (u: string) => MockWebTransport)('https://relay.test/w')
   await wt.open('moqt-20')
   await settle(5)
+  // The connection's own records went at once; each test reads what follows.
+  forwards.length = 0
   const uni = wt.incomingUnidirectionalStreams.getReader()
   return {
     forwards,
@@ -115,7 +121,12 @@ async function harness(
         await settle(2)
       }
     },
+    async write(frame) {
+      const bidi = await wt.createBidirectionalStream()
+      await bidi.writable.getWriter().write(frame)
+    },
     forward: () => onmessage?.({ data: envelope({ t: 'forward' }) } as MessageEvent),
+    last: () => onmessage?.({ data: envelope({ t: 'forward', last: true }) } as MessageEvent),
     level: (level) => onmessage?.({ data: envelope({ t: 'level', level }) } as MessageEvent),
     session: () =>
       onmessage?.({
@@ -159,10 +170,12 @@ describe('a probe’s frames', () => {
     await settle(20)
     h.stop()
 
-    expect(h.forwards).toHaveLength(1)
-    const parts = h.forwards[0]?.parts ?? []
-    for (const p of parts) expect(p.byteLength).toBeLessThanOrEqual(8 * 32 * 1024)
-    expect(parts.reduce((n, p) => n + p.n, 0)).toBe(h.forwards[0]?.n)
+    for (const f of h.forwards) {
+      const parts = f.parts ?? []
+      for (const p of parts) expect(p.byteLength).toBeLessThanOrEqual(8 * 32 * 1024)
+      expect(parts.reduce((n, p) => n + p.n, 0)).toBe(f.n)
+    }
+    const parts = h.forwards.flatMap((f) => f.parts ?? [])
     const groups = hdrGroups(records(parts))
     expect(groups).toHaveLength(800)
     expect(groups).toEqual([...groups].sort((a, b) => Number(a) - Number(b)))
@@ -178,7 +191,9 @@ describe('a probe’s runs', () => {
     await settle(5)
     h.stop()
 
-    const runs = h.forwards.flatMap((f) => f.runs?.runs ?? [])
+    const page = new RunRecorder(0)
+    for (const f of h.forwards) if (f.runs !== undefined) page.absorb(f.runs)
+    const runs = page.take().runs
     expect(runs.map((r) => [r.g, r.n, r.end])).toEqual([
       [0n, 5, 'fin'],
       [1n, 3, 'fin'],
@@ -255,7 +270,8 @@ describe('a probe’s clock', () => {
 
     const marked = h.forwards.filter((f) => f.brk === true)
     expect(marked).toHaveLength(1)
-    expect(marked[0]?.runs?.runs.map((r) => r.g)).toEqual([0n])
+    const upTo = h.forwards.slice(0, h.forwards.indexOf(marked[0]!) + 1)
+    expect(upTo.flatMap((f) => f.runs?.runs.map((r) => r.g) ?? [])).toEqual([0n])
     const after = h.forwards.slice(h.forwards.indexOf(marked[0]!) + 1)
     expect(after.flatMap((f) => f.runs?.runs.map((r) => r.g) ?? [])).toEqual([1n])
   })
@@ -270,8 +286,10 @@ describe('a probe’s clock', () => {
       wall: () => Date.now(),
     }
     const h = await harness('baseline', clock, true)
-    reads = 0
+    // The first object names the connection's role, a record the probe forwards at once.
     await h.send(0, 3)
+    reads = 0
+    await h.send(1, 3)
     h.stop()
     // The hook's stamps on the stream's arrival, its one chunk and its end, and none for the check.
     expect(reads).toBe(3)
@@ -287,9 +305,82 @@ describe('a probe’s rollups', () => {
     await settle(5)
     h.stop()
 
-    const [f] = h.forwards
-    expect(records(f?.parts ?? []).filter((r) => r.t === 'rollup')).toEqual([])
+    const all = records(h.forwards.flatMap((x) => x.parts ?? []))
+    expect(all.filter((r) => r.t === 'rollup')).toEqual([])
+    const f = h.forwards.find((x) => x.rollups !== undefined)
     expect(f?.rollups?.map((r) => r.tracks.map((t) => t.key.d))).toEqual([['rx']])
     expect(f?.conns[0]).not.toHaveProperty('rollup')
+  })
+})
+
+/** Microtasks only: whatever is posted by now was posted in the task that wrote it. */
+const endOfTask = async (): Promise<void> => {
+  for (let i = 0; i < 10; i++) await Promise.resolve()
+}
+
+describe('a probe’s forwards at the end of a task', () => {
+  it('a control frame written right before terminate() reaches the page', async () => {
+    const h = await harness('baseline')
+    await h.send(0, 3)
+    h.forwards.length = 0
+    await h.send(1, 2)
+    // Objects wait for the interval, whose timer this harness never runs.
+    expect(h.forwards).toEqual([])
+    await h.write(subscribeBytes(9n))
+    await endOfTask()
+    h.stop()
+
+    expect(h.forwards).toHaveLength(1)
+    const sent = records(h.forwards[0]?.parts ?? []).filter((r) => r.t === 'ctrl')
+    expect(sent).toEqual([expect.objectContaining({ dir: 'tx' })])
+    // The objects that were waiting go with it.
+    expect(h.forwards[0]?.runs?.runs.map((r) => [r.g, r.n])).toEqual([[1n, 2]])
+  })
+
+  it('forwards a closed rollup interval at once, and a stream that ends with FIN only on the interval', async () => {
+    const h = await harness('baseline')
+    await h.send(0, 3)
+    h.forwards.length = 0
+    await h.send(1, 3)
+    await endOfTask()
+    expect(h.forwards).toEqual([])
+    h.tick()
+    await endOfTask()
+    h.stop()
+    expect(h.forwards).toHaveLength(1)
+    expect(h.forwards[0]?.rollups).toHaveLength(1)
+  })
+
+  it('answers the page’s last call with a forward even when it holds nothing', async () => {
+    const h = await harness('baseline')
+    await endOfTask()
+    h.forwards.length = 0
+    h.last()
+    h.stop()
+    expect(h.forwards).toEqual([expect.objectContaining({ last: true, n: 0 })])
+  })
+})
+
+describe('a probe whose worker calls self.close()', () => {
+  it('forwards everything first, says it is closing, then lets the worker close', async () => {
+    const g = globalThis as { close?: unknown }
+    const closed: number[] = []
+    g.close = () => closed.push(1)
+    try {
+      const h = await harness('baseline')
+      await h.send(0, 3)
+      h.forwards.length = 0
+      await h.send(1, 2)
+      ;(g.close as () => void)()
+      expect(closed).toEqual([1])
+      expect(h.forwards).toHaveLength(1)
+      expect(h.forwards[0]).toMatchObject({ closing: true })
+      expect(h.forwards[0]?.runs?.runs.map((r) => [r.g, r.n])).toEqual([[1n, 2]])
+      // Nothing after: the worker is gone.
+      h.forward()
+      expect(h.forwards).toHaveLength(1)
+    } finally {
+      delete g.close
+    }
   })
 })

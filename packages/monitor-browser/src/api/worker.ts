@@ -162,6 +162,8 @@ export function initWorkerWith(
           // Whether this worker can run the page's triggers on its transports;
           // the page is where a missing recorder is reported.
           recorder: build.recorder !== undefined,
+          // This probe answers the page's last call; an older one does not.
+          last: true,
         }),
       )
     } catch (err) {

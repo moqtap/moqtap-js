@@ -8,6 +8,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.2] - 2026-11-30
+
+### Fixed
+
+- A linked worker's last records, often the player's final UNSUBSCRIBE and
+  its connection's close, were lost when the page terminated the worker, when
+  `end()` was called, or when the worker called `self.close()`. Control
+  messages and connection records now reach the page as they are captured,
+  `end()` waits up to half of `upload.drainDeadlineMs` for each linked
+  worker's last records (not for a worker on 0.15.1 or earlier), and
+  `self.close()` sends them first and ends the worker's connections as
+  `worker-gone`.
+- Uploads could slow down after a control message: the objects-per-second
+  rate that paces them counted every object since the last control message.
+
 ## [0.15.1] - 2026-11-30
 
 ### Fixed

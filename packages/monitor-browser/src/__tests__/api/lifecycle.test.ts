@@ -45,7 +45,13 @@ import type {
   LinkRecord,
   RollupRecord,
 } from '../../types.js'
-import { chunks, concatBytes, encodeControl, subscribeBytes } from '../decode/vectors.js'
+import {
+  chunks,
+  concatBytes,
+  encodeControl,
+  subgroupBytes,
+  subscribeBytes,
+} from '../decode/vectors.js'
 import { attempt, init, workerBuild } from '../support/init.js'
 import { type DecodedBw, factsOf } from '../support/runs.js'
 import { settle, until } from '../support/settle.js'
@@ -1155,8 +1161,22 @@ describe('a linked worker that falls silent', () => {
     dropped: 0,
   })
 
+  /** The forward that answers the page's last call. */
+  const lastFwd = (conns: readonly unknown[]) => ({
+    t: 'fwd',
+    last: true,
+    n: 0,
+    dropped: 0,
+    ready: true,
+    conns,
+  })
+
   /** A page with one linked worker whose messages the test writes, on a clock it moves. */
-  async function silentWorker(): Promise<{
+  async function silentWorker(
+    over: Partial<CollectorConfig> = {},
+    /** The hello says the probe answers the page's last call, as a current one does. */
+    answersLast = false,
+  ): Promise<{
     posts: Post[]
     c: ReturnType<typeof init>
     port: () => MessagePort | undefined
@@ -1176,7 +1196,7 @@ describe('a linked worker that falls silent', () => {
       },
       terminate: () => {},
     }
-    const c = init(base(), {
+    const c = init(base(over), {
       ...quiet,
       fetchImpl: impl,
       clock: { now: () => t, wall: () => t },
@@ -1185,7 +1205,14 @@ describe('a linked worker that falls silent', () => {
     })
     c.linkWorker(target)
     await settle(5)
-    listener?.({ data: { __moqtap_collector__: 8, t: 'hello', timeOrigin: 0 } })
+    listener?.({
+      data: {
+        __moqtap_collector__: 8,
+        t: 'hello',
+        timeOrigin: 0,
+        ...(answersLast ? { last: true } : {}),
+      },
+    })
     port?.postMessage({ __moqtap_collector__: 8, t: 'open' })
     return {
       posts,
@@ -1306,6 +1333,66 @@ describe('a linked worker that falls silent', () => {
 
     expect(await runEntries(w.posts)).toBe(1)
     w.port()?.close()
+  })
+
+  it('takes the forwards of a worker asked for its last one, until it answers', async () => {
+    // The harness runs 1 s timers in 10 ms; the 2 s wait for the answer stays 2 s.
+    const w = await silentWorker({ upload: { drainDeadlineMs: 4_000 } }, true)
+    forward(w.port(), [], [open()])
+    await settle(5)
+    const port = w.port()
+    if (port === undefined) throw new Error('not linked')
+    let asked = 0
+    port.onmessage = (e: MessageEvent) => {
+      if (linkMessage(e.data)?.t !== 'forward' || e.data.last !== true) return
+      asked += 1
+      setTimeout(() => {
+        forward(port, [rollup(0)], [open()], piece(4n, 0n, 2, false))
+        port.postMessage({ __moqtap_collector__: 8, ...lastFwd([open()]) })
+      }, 50)
+    }
+    await w.c.end()
+
+    expect(asked).toBe(1)
+    const all = await allRecords(w.posts)
+    expect(of(all, 'rollup').filter((r) => r.conn === 'w-conn')).toHaveLength(1)
+    expect(await runEntries(w.posts)).toBe(1)
+    expect(of(all, 'end')).toHaveLength(1)
+    port.close()
+  })
+
+  it('does not let a worker that never answers end() hold it past half the deadline', async () => {
+    const w = await silentWorker({ upload: { drainDeadlineMs: 600 } }, true)
+    forward(w.port(), [], [open()])
+    await settle(5)
+    const t0 = performance.now()
+    await w.c.end()
+    const took = performance.now() - t0
+
+    expect(took).toBeGreaterThanOrEqual(250)
+    expect(took).toBeLessThan(1_500)
+    const all = await allRecords(w.posts)
+    expect(of(all, 'end')).toEqual([expect.objectContaining({ reason: 'app' })])
+    w.port()?.close()
+  })
+
+  it('asks nothing of a worker whose hello predates the last call', async () => {
+    const w = await silentWorker({ upload: { drainDeadlineMs: 2_000 } })
+    forward(w.port(), [], [open()])
+    await settle(5)
+    let asked = 0
+    const port = w.port()
+    if (port === undefined) throw new Error('not linked')
+    port.onmessage = (e: MessageEvent) => {
+      if (linkMessage(e.data)?.t === 'forward') asked += 1
+    }
+    const t0 = performance.now()
+    await w.c.end()
+
+    expect(performance.now() - t0).toBeLessThan(500)
+    expect(asked).toBe(0)
+    expect(of(await allRecords(w.posts), 'end')).toHaveLength(1)
+    port.close()
   })
 
   it('seals what a terminated worker posted before dying, once', async () => {
@@ -2174,5 +2261,186 @@ describe('nothing before the session attaches is lost', () => {
     expect(counted('early.dataChunks')).toBe(2)
     expect(counted('early.dataBytes')).toBe(9)
     expect((of(all, 'end')[0] as EndRecord).counters.parseFailures).toBe(0)
+  })
+})
+
+describe('a linked worker’s last records', () => {
+  /** A page linked to a probe in this realm, the probe's connection open on `moqt-20`. */
+  async function linkedProbe(): Promise<{
+    posts: Post[]
+    c: ReturnType<typeof init>
+    wt: MockWebTransport
+    channel: MessageChannel
+  }> {
+    const { posts, impl } = recordingFetch()
+    const channel = new MessageChannel()
+    const c = init(base(), { ...quiet, fetchImpl: impl })
+    c.linkWorker(channel.port1)
+    await settle(5)
+    const probe = initWorkerWith(workerBuild, channel.port2)
+    expect(await probe.linked).toBe(true)
+    const wt = await openTransport()
+    return { posts, c, wt, channel }
+  }
+
+  /** Deliver one subgroup stream of `n` objects of group `g`, and read it to its FIN. */
+  async function objects(
+    wt: MockWebTransport,
+    uni: ReadableStreamDefaultReader<unknown>,
+    g: bigint,
+    n: number,
+  ): Promise<void> {
+    const list = Array.from({ length: n }, (_, i) => ({ id: BigInt(i), bytes: 4 }))
+    wt.deliverUniStream([subgroupBytes({ alias: 4n, group: g, objects: list })]).close()
+    const arrived = await uni.read()
+    const reader = (arrived.value as ReadableStream<Uint8Array>).getReader()
+    for (;;) if ((await reader.read()).done) break
+  }
+
+  const objectsSent = async (posts: readonly Post[]): Promise<number> => {
+    let n = 0
+    for (const p of posts) for (const r of (await factsOf(p.body)).runs) n += r.ids.length
+    return n
+  }
+
+  it('end() waits for each worker’s last forward, bounded by the deadline', async () => {
+    const { posts, c, wt, channel } = await linkedProbe()
+    const uni = wt.incomingUnidirectionalStreams.getReader()
+    await objects(wt, uni, 0n, 4)
+    await settle(5)
+    // Well inside the forward interval: these ride only the last forward.
+    await objects(wt, uni, 1n, 3)
+    await c.end()
+
+    expect(await objectsSent(posts)).toBe(7)
+    expect(of(await allRecords(posts), 'end')).toHaveLength(1)
+    channel.port1.close()
+    channel.port2.close()
+  })
+
+  it('self.close() forwards first and closes its connections as worker-gone', async () => {
+    const g = globalThis as { close?: unknown }
+    let closed = 0
+    g.close = () => {
+      closed += 1
+    }
+    try {
+      const { posts, c, wt, channel } = await linkedProbe()
+      await deliverControl(wt, [subscribeBytes(1n, 'video')])
+      const uni = wt.incomingUnidirectionalStreams.getReader()
+      await objects(wt, uni, 0n, 4)
+      ;(g.close as () => void)()
+      expect(closed).toBe(1)
+      await settle(10)
+      // Gone at once: no silence to wait out, and nothing asked of it at the end.
+      const t0 = performance.now()
+      await c.end()
+      expect(performance.now() - t0).toBeLessThan(1_500)
+
+      const all = await allRecords(posts)
+      expect(of(all, 'link').map((l) => l.ev)).toEqual(['linked', 'gone'])
+      const [conn] = connections(all).values()
+      expect(of(all, 'conn-close')).toEqual([
+        expect.objectContaining({ conn: conn?.conn, cause: 'worker-gone' }),
+      ])
+      expect(of(all, 'ctrl').length).toBeGreaterThan(0)
+      expect(await objectsSent(posts)).toBe(4)
+      channel.port1.close()
+      channel.port2.close()
+    } finally {
+      delete g.close
+    }
+  })
+})
+
+describe('end() with a worker that never answers', () => {
+  /** A page with one hand-driven worker whose hello says it answers the last call. */
+  async function page(fetchImpl: typeof fetch): Promise<{
+    c: ReturnType<typeof init>
+    port: () => MessagePort | undefined
+  }> {
+    let listener: ((e: { data?: unknown }) => void) | undefined
+    let port: MessagePort | undefined
+    const target = {
+      postMessage: (_m: unknown, transfer?: Transferable[]) => {
+        port = transfer?.[0] as MessagePort | undefined
+      },
+      addEventListener: (_t: 'message', f: (e: { data?: unknown }) => void) => {
+        listener = f
+      },
+    }
+    const c = init(base(), { ...quiet, fetchImpl })
+    c.linkWorker(target)
+    await settle(5)
+    listener?.({ data: { __moqtap_collector__: 8, t: 'hello', timeOrigin: 0, last: true } })
+    port?.postMessage({ __moqtap_collector__: 8, t: 'open' })
+    await settle(5)
+    return { c, port: () => port }
+  }
+
+  it('still sends its bodies within the deadline when ingest is slow', async () => {
+    const posts: Post[] = []
+    const slow = (async (url: string, init: RequestInit) => {
+      const clock = clockProbe(url)
+      if (clock !== undefined) return clock
+      await new Promise((r) => setTimeout(r, 300))
+      const body =
+        init.body instanceof Blob
+          ? new Uint8Array(await init.body.arrayBuffer())
+          : new Uint8Array(init.body as unknown as ArrayBufferLike as never)
+      posts.push({ url, body })
+      return { ok: true, status: 200, headers: { get: () => null } } as unknown as Response
+    }) as unknown as typeof fetch
+    const { c, port } = await page(slow)
+    c.annotate('before-the-end')
+    // Let the first upload go, so the end's bodies queue behind nothing.
+    await settle(10, 400)
+    const t0 = performance.now()
+    await c.end()
+
+    expect(performance.now() - t0).toBeLessThan(2_400)
+    const all = await allRecords(posts)
+    expect(of(all, 'end')).toHaveLength(1)
+    expect(of(all, 'note').map((n) => n.name)).toContain('before-the-end')
+    port()?.close()
+  })
+
+  it('restores the global after an overrun ended the instance during end()', async () => {
+    const { posts, impl } = recordingFetch()
+    const { c, port } = await page(impl)
+    expect(g.WebTransport).not.toBe(MockWebTransport)
+    const ending = c.end()
+    await settle(5)
+    port()?.postMessage({
+      __moqtap_collector__: 8,
+      t: 'overrun',
+      at: 1_234,
+      signal: 'control-plane rate exceeded 1/s',
+    })
+    await ending
+
+    expect(g.WebTransport).toBe(MockWebTransport)
+    expect(of(await allRecords(posts), 'end')).toEqual([
+      expect.objectContaining({ reason: 'overrun' }),
+    ])
+    port()?.close()
+  })
+
+  it('restores the global when end() follows an overrun', async () => {
+    const { posts, impl } = recordingFetch()
+    const { c, port } = await page(impl)
+    port()?.postMessage({
+      __moqtap_collector__: 8,
+      t: 'overrun',
+      at: 1_234,
+      signal: 'control-plane rate exceeded 1/s',
+    })
+    await until(async () => of(await allRecords(posts), 'end').length > 0)
+    expect(g.WebTransport).not.toBe(MockWebTransport)
+    await c.end()
+
+    expect(g.WebTransport).toBe(MockWebTransport)
+    expect(of(await allRecords(posts), 'end')).toHaveLength(1)
+    port()?.close()
   })
 })

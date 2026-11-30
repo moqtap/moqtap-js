@@ -94,21 +94,21 @@ const FORBIDDEN_CODEC_IMPORTS = ['encodeMessage', 'encodeSubgroupStream', 'encod
  */
 const CEILING_GZ = {
   /** `.`: every draft, every feature. */
-  root: 94_000,
+  root: 94_500,
   /** `./draftNN`: one draft, every feature. */
-  draft: 74_000,
+  draft: 74_500,
   /** `./draftNN/thin`: one draft, no optional feature. */
-  thin: 60_500,
+  thin: 61_000,
   /** `compose({ features: [workers] })`: a page whose transports live in its workers. */
-  linked: 30_500,
+  linked: 31_000,
   /**
    * `compose({ features: [workers, escalation, persistence] })` built for
    * es2019 and es2020, where `#` members cost WeakMap helpers.
    */
-  es2019: 39_000,
-  es2020: 37_000,
+  es2019: 39_500,
+  es2020: 37_500,
   /** `./worker`: every draft and the flight recorder. */
-  worker: 65_000,
+  worker: 65_500,
   /** `./draftNN/worker`. */
   draftWorker: 46_000,
   /** `./draftNN/thin/worker`. */

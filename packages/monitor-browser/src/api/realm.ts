@@ -108,6 +108,9 @@ import { relayOf } from './relay.js'
  */
 const DROPPABLE: ReadonlySet<RecordType> = new Set<RecordType>(['hdr', 'flight', 'note'])
 
+/** Whether a record of type `t` may be dropped under pressure. */
+export const droppable = (t: RecordType): boolean => DROPPABLE.has(t)
+
 /**
  * How many send streams may hold ack state at once.
  *
@@ -193,6 +196,8 @@ export interface RealmHost {
   onConnReady(): void
   /** A connection closed and its last records are written. */
   onConnClosed(): void
+  /** A stream ended: `fin`, `reset` (sent or received) or `gone`. */
+  onStreamEnd?(end: 'fin' | 'reset' | 'gone'): void
   /** The control plane outran the collector. The realm has already stopped observing. */
   onOverrun(atMono: Mono, signal: string): void
   /** The release pacer's input. */
@@ -458,7 +463,9 @@ export class RealmObserver {
   private _skipRaw = false
   private _ctrlWindowStart = 0
   private _ctrlInWindow = 0
+  private _objWindowStart = 0
   private _objectsInWindow = 0
+  private _objectRate = 0
   private _droppedRecords = 0
   private _sampledTypes = new Set<string>()
   private _transportsRefused = 0
@@ -545,9 +552,14 @@ export class RealmObserver {
     return this._runs
   }
 
-  /** Objects seen in the current one-second window: the pacer's pressure signal. */
+  /**
+   * The pacer's pressure signal: objects counted in the latest completed
+   * one-second window, each window opened by the first object after the last
+   * one closed. Unchanged while no object arrives, so silence never reads as
+   * a collapsed rate.
+   */
   get objectRate(): number {
-    return this._objectsInWindow
+    return this._objectRate
   }
 
   /** Every connection this realm has seen, open ones first. */
@@ -866,6 +878,7 @@ export class RealmObserver {
     if (ended !== undefined) conn.rollup.onGroupEnd(ended.key, ended.g)
     conn.resets.delete(streamId)
     conn.errored.delete(streamId)
+    this._host.onStreamEnd?.(end)
   }
 
   onStreamError(sessionId: string, streamId: number, error: unknown): void {
@@ -886,6 +899,7 @@ export class RealmObserver {
     const key = conn.dispatcher?.trackForStream(streamId, d) ?? null
     if (key !== null) conn.rollup.observeReset(key, code, at)
     else if (conn.dispatcher !== null) conn.rollup.count('resets.untracked', 1)
+    this._host.onStreamEnd?.('reset')
   }
 
   onDatagram(c: DatagramChunk): void {
@@ -927,7 +941,7 @@ export class RealmObserver {
     // package's fallback for it — a choice the spec does not make and nothing
     // has validated.
     this._host.onPressure({
-      objectsPerSec: this._objectsInWindow,
+      objectsPerSec: this._objectRate,
       writerReadyMs: p.readyLatencyMs,
       at: p.at,
     })
@@ -1006,6 +1020,11 @@ export class RealmObserver {
       json: this._sink.json,
       raw: this._sink.raw,
       onObject: (s: ObjectSample): void => {
+        if (s.at - this._objWindowStart >= 1000) {
+          this._objectRate = this._objectsInWindow
+          this._objWindowStart = s.at
+          this._objectsInWindow = 0
+        }
         this._objectsInWindow += 1
         const c = conn()
         const role: Role = s.key.dir === 'tx' ? 'publisher' : 'subscriber'
@@ -1282,7 +1301,6 @@ export class RealmObserver {
     if (at - this._ctrlWindowStart >= 1000) {
       this._ctrlWindowStart = at
       this._ctrlInWindow = 0
-      this._objectsInWindow = 0
     }
     this._ctrlInWindow += 1
     const limit = this._o.config.limits.controlRatePerSec
