@@ -124,7 +124,7 @@ describe('a page that never constructs a WebTransport', () => {
   it('records, stores, beacons and uploads nothing, whatever it calls and however it ends', async () => {
     const { posts, impl } = recordingFetch()
     const { backend, ops } = countingBackend()
-    const store = await ChunkStore.open('db', 1024 * 1024, { backend })
+    const store = await ChunkStore.open('db', { backend })
     const lock = recordingLocks()
     const beacons: string[] = []
     const life = lifecycle()
@@ -167,7 +167,7 @@ describe('a page that never constructs a WebTransport', () => {
   })
 
   it('leaves an earlier page load’s backlog alone until a session begins', async () => {
-    const store = await ChunkStore.open('db', 1024 * 1024, { backend: new MemoryBackend() })
+    const store = await ChunkStore.open('db', { backend: new MemoryBackend() })
     const left: Chunk = {
       sessionId: 'earlier',
       instanceId: 'dead',

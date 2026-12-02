@@ -1,11 +1,7 @@
 /**
- * A flight dump and the page's outbox it is sealed into, from the page's own
- * realm and from a linked worker's.
- *
- * Each slice of a dump becomes a body of its own, sealed at once. During an
- * outage the outbox already holds bodies nothing has answered yet, and a dump
- * larger than the room left beside them must give way itself: an older body
- * pushed out to make room for it would be data lost to a recording.
+ * A flight dump sealed during an outage, from the page's own realm and from a
+ * linked worker's: every slice is kept, and so is every body the outbox
+ * already held.
  */
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -48,8 +44,8 @@ afterEach(() => {
 
 const quiet = { persist: false, noLifecycleListeners: true, locks: null } as const
 
-describe('a flight dump larger than the outbox has room for', () => {
-  it('drops its own oldest slices, never a body the outbox already held', async () => {
+describe('a flight dump during an outage', () => {
+  it('is kept whole, beside every body the outbox already held', async () => {
     let recorder: RealmRecorder | undefined
     const capturing: FlightRecorderFeature = {
       ...flightRecorder,
@@ -82,7 +78,6 @@ describe('a flight dump larger than the outbox has room for', () => {
       {
         apiKey: 'pk_test',
         endpoint: 'https://ingest.test/v1/ingest',
-        // The smallest outbox there is: eight bodies' worth.
         storage: { quotaBytes: 0 },
         // Armed, so the ring fills; the test fires the dump itself.
         flightRecorder: { triggers: { stall: { afterMs: 600_000 } } },
@@ -122,14 +117,13 @@ describe('a flight dump larger than the outbox has room for', () => {
     const batches = of(all, 'batch') as BatchRecord[]
     expect(batches.map((b) => b.seq)).toEqual(batches.map((_, i) => i))
 
-    // What is kept is the end of the dump, the moments before the trigger.
-    expectTail(all)
+    expectWhole(all)
     expect(errors).toEqual([])
   })
 })
 
-describe('a flight dump larger than the store has room for', () => {
-  it('drops its own oldest slices, never a copy another page stored', async () => {
+describe('a flight dump beside another page’s stored bodies', () => {
+  it('is kept whole, and evicts no copy another page stored', async () => {
     let recorder: RealmRecorder | undefined
     const capturing: FlightRecorderFeature = {
       ...flightRecorder,
@@ -143,11 +137,8 @@ describe('a flight dump larger than the store has room for', () => {
       features: ALL_FEATURES.map((f) => (f.feature === 'flightRecorder' ? capturing : f)),
     })
 
-    // Another tab's bodies, still unsent, fill all but 52 KB and a threshold
-    // of the store: room for one slice's body beside what this page buffers,
-    // under a threshold, before it seals, and less than the dump's bodies come to.
-    const quota = 15 * 64 * 1024 + 52 * 1024 + 32 * 1024
-    const store = await ChunkStore.open('db', quota, { backend: new MemoryBackend() })
+    // Another tab's bodies, still unsent.
+    const store = await ChunkStore.open('db', { backend: new MemoryBackend() })
     const theirs: string[] = []
     for (let seq = 0; seq < 15; seq++) {
       const chunk: Chunk = {
@@ -182,7 +173,7 @@ describe('a flight dump larger than the store has room for', () => {
       {
         apiKey: 'pk_test',
         endpoint: 'https://ingest.test/v1/ingest',
-        storage: { quotaBytes: quota },
+        storage: { quotaBytes: 0 },
         flightRecorder: { triggers: { stall: { afterMs: 600_000 } } },
         onInternalError: (e) => errors.push(e),
       },
@@ -208,25 +199,22 @@ describe('a flight dump larger than the store has room for', () => {
     release()
     await c.end()
     await until(() => posts.length > 0)
-    expectTail(await allRecords(posts))
+    expectWhole(await allRecords(posts))
     expect(errors).toEqual([])
   })
 })
 
-/** The kept slices of the one dump in `all`: fewer than it had, its last ones, each marked. */
-function expectTail(all: readonly EnvelopeRecord[]): void {
+/** Every slice of the one dump in `all`, in order, none of them truncated. */
+function expectWhole(all: readonly EnvelopeRecord[]): void {
   const slices = of(all, 'flight') as FlightRecord[]
-  expect(slices.length).toBeGreaterThan(0)
+  expect(slices.length).toBeGreaterThan(1)
   const parts = (slices[0] as FlightRecord).parts as number
-  expect(slices.length).toBeLessThan(parts)
-  expect(slices.map((s) => s.part)).toEqual(
-    Array.from({ length: slices.length }, (_, i) => parts - slices.length + i),
-  )
-  expect(slices.every((s) => s.truncated)).toBe(true)
+  expect(slices.map((s) => s.part)).toEqual(Array.from({ length: parts }, (_, i) => i))
+  expect(slices.some((s) => s.truncated)).toBe(false)
 }
 
-describe("a linked worker's flight dump larger than the outbox has room for", () => {
-  it('drops its own oldest slices, never a body the page already held', async () => {
+describe("a linked worker's flight dump during an outage", () => {
+  it('is kept whole, beside every body the page already held', async () => {
     let release = (): void => {}
     const outage = new Promise<void>((r) => {
       release = r
@@ -325,13 +313,13 @@ describe("a linked worker's flight dump larger than the outbox has room for", ()
     expect(notes).toEqual(['held-0', 'held-1', 'held-2'])
     const batches = of(all, 'batch') as BatchRecord[]
     expect(batches.map((b) => b.seq)).toEqual(batches.map((_, i) => i))
-    expectTail(all)
+    expectWhole(all)
     expect(errors).toEqual([])
   })
 })
 
 describe('a flight dump of one slice', () => {
-  it('is written however little room the outbox has left, as any record is', () => {
+  it('is written as any record is', () => {
     const config = resolveConfig({
       apiKey: 'pk_test',
       endpoint: 'https://ingest.test/v1/ingest',
@@ -353,12 +341,9 @@ describe('a flight dump of one slice', () => {
         onTrigger() {},
         onConnReady() {},
         onConnClosed() {},
-        onOverrun() {},
         onPressure() {},
         onBytes() {},
         flush() {},
-        // Less than a body: the outbox is all but full.
-        dumpRoom: () => 2048,
         onError: (err) => {
           throw err
         },

@@ -187,7 +187,7 @@ describe('a hold heard by an earlier page load', () => {
     const errors: unknown[] = []
     const one = init(config(errors), {
       ...quiet,
-      store: await ChunkStore.open('db', 1 << 20, { backend }),
+      store: await ChunkStore.open('db', { backend }),
       fetchImpl: first.impl,
     })
     attempt()
@@ -201,7 +201,7 @@ describe('a hold heard by an earlier page load', () => {
     const second = recordingFetch()
     const two = init(config(errors), {
       ...quiet,
-      store: await ChunkStore.open('db', 1 << 20, { backend }),
+      store: await ChunkStore.open('db', { backend }),
       fetchImpl: second.impl,
     })
     attempt()

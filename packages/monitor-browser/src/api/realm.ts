@@ -9,7 +9,7 @@
  * those, and in a worker the host is the probe that forwards the frames to the
  * page.
  *
- * Three rules govern everything below.
+ * Two rules govern everything below.
  *
  * **1. The seam is a bounded enqueue and nothing else.** `types.ts` states the
  * contract: "every method runs synchronously on the page's own data path —
@@ -19,11 +19,6 @@
  *
  * **2. Nothing throws into the page.** Every observer method is wrapped, and
  * every failure goes to the host's error handler.
- *
- * **3. The overrun policy is a state, not a degradation.** Control frames and
- * the connection records are **non-droppable**; per-object detail is
- * droppable. When even the non-droppable set cannot be kept up with, the realm
- * stops observing and tells its host, which ends the instance.
  */
 
 import { StreamDispatcher, TrackKeys } from '../decode/index.js'
@@ -87,29 +82,15 @@ import type { FlightRecorderFeature, RealmRecorder, Ring } from './features.js'
 import { relayOf } from './relay.js'
 
 /**
- * The droppable set, and the whole of it.
- *
- * "**Never sample a non-droppable type.** Under pressure, sample only the
- * droppable ones, and record exactly which." A dropped record must not change
- * the meaning of one that survives:
- *
- *  - `ctrl` is **non-droppable**: the control plane is what ingest reparses to
- *    recover every track name, namespace and status the client deliberately does
- *    not ship. A rollup row whose binding message was dropped is a row
- *    ingest cannot name.
- *  - `conn-open`, `conn-close`, `setup`, `end`, `link`, `life` and `escalation`
- *    are **non-droppable**: a handful per connection or per instance, and each
- *    one explains every record around it.
- *  - `rollup` is **non-droppable**: already O(1) per interval, and its counters
- *    are cumulative, so a dropped one is a hole in a total rather than a missing
- *    sample.
- *  - `hdr`, `flight` and `note` are **droppable**: per-object detail and
- *    customer annotations, each of which is one of many.
+ * Record types a probe forwards on its interval rather than at the end of the
+ * task that wrote them: per-object detail and annotations, too many for a
+ * message each. Every other type explains the records around it and goes at
+ * once. No type is ever dropped.
  */
-const DROPPABLE: ReadonlySet<RecordType> = new Set<RecordType>(['hdr', 'flight', 'note'])
+const BATCHED: ReadonlySet<RecordType> = new Set<RecordType>(['hdr', 'flight', 'note'])
 
-/** Whether a record of type `t` may be dropped under pressure. */
-export const droppable = (t: RecordType): boolean => DROPPABLE.has(t)
+/** Whether a probe forwards a record of type `t` on its interval. */
+export const batched = (t: RecordType): boolean => BATCHED.has(t)
 
 /**
  * How many send streams may hold ack state at once.
@@ -120,12 +101,6 @@ export const droppable = (t: RecordType): boolean => DROPPABLE.has(t)
  * insertion order makes the sweep the oldest ones.
  */
 const MAX_ACK_STREAMS = 256
-
-/**
- * What a body adds around the frames it seals: the preamble and the batch
- * record, whose list of lost bodies runs to 256 sequence numbers.
- */
-export const BODY_OVERHEAD_BYTES = 4 * 1024
 
 /** From this level an `hdr` record carries the payload size. */
 const SIZES = levelIndex('headers+sizes')
@@ -183,9 +158,9 @@ export interface HostSink extends RecordSink {
 /** Where a realm's records go, and who it tells about what it sees. */
 export interface RealmHost {
   /**
-   * The buffer records are written into. `pendingBytes` drives the droppable
-   * gate: what the buffer will cost to upload, which a host that compresses
-   * before it forwards weighs below its raw size.
+   * The buffer records are written into. `pendingBytes` is what it will cost
+   * to upload, which a host that compresses before it forwards weighs below
+   * its raw size.
    */
   readonly sink: HostSink
   /** The detail level records are stamped with. */
@@ -198,8 +173,6 @@ export interface RealmHost {
   onConnClosed(): void
   /** A stream ended: `fin`, `reset` (sent or received) or `gone`. */
   onStreamEnd?(end: 'fin' | 'reset' | 'gone'): void
-  /** The control plane outran the collector. The realm has already stopped observing. */
-  onOverrun(atMono: Mono, signal: string): void
   /** The release pacer's input. */
   onPressure(p: PressureSample): void
   /** A byte was written to the sink: the seal schedule counts them. */
@@ -209,11 +182,6 @@ export interface RealmHost {
    * a dump many bodies long never piles up in one buffer.
    */
   flush(): void
-  /**
-   * Bytes of bodies the host can still take, sealed at once, without pushing
-   * out any body it already holds. A flight dump never takes more.
-   */
-  dumpRoom(): number
   onError(err: unknown): void
   /** A connection opened, or its draft became known: bodies list it under its ordinal. */
   onConn?(c: number, draft: SupportedDraft | null, relay: string): void
@@ -461,19 +429,14 @@ export class RealmObserver {
   /** This realm is the hook's observer. */
   private _live = false
   private _skipRaw = false
-  private _ctrlWindowStart = 0
-  private _ctrlInWindow = 0
   private _objWindowStart = 0
   private _objectsInWindow = 0
   private _objectRate = 0
   private _droppedRecords = 0
   private _sampledTypes = new Set<string>()
-  private _transportsRefused = 0
   /** Counters of connections that have closed, so the instance total survives them. */
   private _closedParseFailures = 0
   private _closedBucketsRefused = 0
-  private _overrunAt: Mono | undefined
-  private _overrunSignal: string | undefined
   /** A closing connection's last interval is being written; it passes the halt gate. */
   private _closing = false
   private readonly _runs: RunRecorder
@@ -531,7 +494,7 @@ export class RealmObserver {
     return this._halted
   }
 
-  /** Records refused by the droppable gate or the pre-draft buffer cap. */
+  /** Records and chunks lost before the session or its draft could take them. */
   get droppedRecords(): number {
     return this._droppedRecords
   }
@@ -651,7 +614,7 @@ export class RealmObserver {
    */
   counters(): Omit<EndCounters, 'chunksDropped'> {
     let parseFailures = this._closedParseFailures
-    let bucketsRefused = this._closedBucketsRefused + this._transportsRefused
+    let bucketsRefused = this._closedBucketsRefused
     for (const c of this._connections.values()) {
       parseFailures += c.rollup.parseFailures
       bucketsRefused += c.rollup.bucketsRefused
@@ -662,8 +625,6 @@ export class RealmObserver {
       bucketsRefused,
       parseFailures,
       sampledTypes: [...this._sampledTypes],
-      ...(this._overrunAt !== undefined ? { overrunAt: this._overrunAt - this._origin } : {}),
-      ...(this._overrunSignal !== undefined ? { overrunSignal: this._overrunSignal } : {}),
     }
   }
 
@@ -709,16 +670,8 @@ export class RealmObserver {
     // else. At the default depth that is 32 MiB, and every `_ring.push` site is
     // behind `_armed()`, so a realm with no trigger or no transport never
     // writes to it. A session opens before its first chunk, which keeps the
-    // allocation off the data path. Ahead of the cap: a refused transport's
-    // bytes are still ringed.
+    // allocation off the data path.
     if (this._armed()) this._recorder?.ring.reserve()
-    if (this._connections.size >= this._o.config.limits.maxConcurrentTransports) {
-      // "Cap concurrent transports at 8: real clients are genuinely
-      // bounded there, so the cap only ever fires on something wrong." Counted,
-      // never silent (rule 2). Cumulative is deliberately uncapped.
-      this._transportsRefused += 1
-      return
-    }
     const config = this._o.config
     const offered = offeredOf(s.options?.protocols ?? [], draftOfOffered)
     const keys = new TrackKeys({ maxBuckets: config.metrics.maxTracks })
@@ -919,7 +872,8 @@ export class RealmObserver {
     if (conn === undefined) return
     this._runs.bw.add(conn.c, c.direction === 'tx', c.at, c.data.byteLength)
     if (conn.dispatcher !== null) conn.dispatcher.onDatagram(c)
-    else if (conn.pendingDatagrams.length < 512) {
+    else if (this._pendingRoom(conn, c.data.byteLength)) {
+      conn.pendingBytes += c.data.byteLength
       conn.pendingDatagrams.push({ ...c, data: c.data.slice() })
     }
   }
@@ -1055,7 +1009,6 @@ export class RealmObserver {
         this._runs.onPayload(conn().c, streamId, at)
       },
       onControlFrame: (e: ControlFrameEvent): void => {
-        this._noteControlFrame(e.at)
         if (this._halted) return
         rollup.onControlFrame(e)
       },
@@ -1072,16 +1025,8 @@ export class RealmObserver {
   }
 
   /** With `text`, `r`'s `JSON.stringify`. */
-  private _writeRecord(r: EnvelopeRecord, gated = true, text?: string): void {
+  private _writeRecord(r: EnvelopeRecord, text?: string): void {
     if (this._halted && !this._closing) {
-      this._skipRaw = true
-      return
-    }
-    // "Never sample a non-droppable type. Under pressure, sample only
-    // the droppable ones, and record exactly which."
-    if (gated && DROPPABLE.has(r.t) && this._underPressure()) {
-      this._droppedRecords += 1
-      this._sampledTypes.add(r.t)
       this._skipRaw = true
       return
     }
@@ -1097,36 +1042,11 @@ export class RealmObserver {
   }
 
   /**
-   * A flight dump, through the droppable gate once for all its slices: a dump
-   * missing a middle slice would read as a stall that never happened. The host
-   * sends each slice on before the next is written, so the buffer holds about
-   * one at a time.
-   *
-   * Each slice becomes a body of its own, all at once, so a dump the host has
-   * no room for would push out bodies it already holds. The dump gives way
-   * instead: its oldest slices go, as its oldest objects do past its byte
-   * budget, and the slices that remain say `truncated`. A dump of one slice is
-   * one record in the open buffer, no larger than a body's worth, and is
-   * written as any other record is.
+   * A flight dump, whole. The host sends each slice on before the next is
+   * written, so the buffer holds about one at a time.
    */
   private _writeDump(slices: readonly FlightRecord[]): void {
-    if (slices.length === 0) return
-    if (this._halted && !this._closing) {
-      this._skipRaw = true
-      return
-    }
-    const fit = this._underPressure() ? 0 : slices.length === 1 ? 1 : this._dumpFit(slices.length)
-    if (fit === 0) {
-      this._droppedRecords += slices.length
-      this._sampledTypes.add('flight')
-      this._skipRaw = true
-      return
-    }
-    const kept =
-      fit < slices.length
-        ? slices.slice(slices.length - fit).map((s) => ({ ...s, truncated: true }))
-        : slices
-    for (let i = 0; i < kept.length; i++) {
+    for (let i = 0; i < slices.length; i++) {
       if (i > 0) {
         try {
           this._host.flush()
@@ -1134,30 +1054,12 @@ export class RealmObserver {
           this._host.onError(err)
         }
       }
-      this._writeRecord(kept[i] as FlightRecord, false)
+      this._writeRecord(slices[i] as FlightRecord)
     }
   }
 
   /**
-   * How many of a dump's `n` slices the host has room for. A slice encodes to
-   * at most a body's worth, never under 1 KB, and its body adds a batch
-   * header around it.
-   */
-  private _dumpFit(n: number): number {
-    let room: number
-    try {
-      room = this._host.dumpRoom()
-    } catch (err) {
-      this._host.onError(err)
-      return 0
-    }
-    const perBody = Math.max(1024, this._o.config.upload.byteThreshold) + BODY_OVERHEAD_BYTES
-    return Math.max(0, Math.min(n, Math.floor(room / perBody)))
-  }
-
-  /**
-   * One object's header, while detail is raised. Through the droppable gate,
-   * so a buffer near its cap sheds these before anything that explains them.
+   * One object's header, while detail is raised.
    *
    * Priority and subgroup are read off the counter that reported `s`, here and
    * not on the sample, so a baseline object never carries them.
@@ -1165,23 +1067,17 @@ export class RealmObserver {
   private _writeHdr(c: Connection, s: ObjectSample, lvl: DetailLevel): void {
     this._writeRecord(
       HDR,
-      true,
       hdrJson(this._origin, c.idJson, s, lvl, c.dispatcher?.fieldsOf(s) ?? null),
     )
   }
 
-  /** A non-droppable record, written past the halt gate. */
+  /** A connection record, written past the halt gate. */
   private _writeCritical(r: EnvelopeRecord): void {
     try {
       this._host.sink.json(r)
     } catch (err) {
       this._host.onError(err)
     }
-  }
-
-  /** The buffer, as its host weighs it, is close to its cap. Droppable types give way. */
-  private _underPressure(): boolean {
-    return this._host.sink.pendingBytes > 6 * this._o.config.upload.byteThreshold
   }
 
   /* ── connection records ───────────────────────────────────────────────── */
@@ -1287,30 +1183,6 @@ export class RealmObserver {
     }
   }
 
-  /* ── overrun ──────────────────────────────────────────────────────────── */
-
-  /**
-   * Control-plane rate, in a one-second window.
-   *
-   * "If even the non-droppable types cannot be kept up with — a fuzzing
-   * peer, a relay flapping thousands of streams — **stop collecting rather than
-   * degrade.**" Control frames are the non-droppable type with an unbounded
-   * arrival rate, so they are the signal.
-   */
-  private _noteControlFrame(at: Mono): void {
-    if (at - this._ctrlWindowStart >= 1000) {
-      this._ctrlWindowStart = at
-      this._ctrlInWindow = 0
-    }
-    this._ctrlInWindow += 1
-    const limit = this._o.config.limits.controlRatePerSec
-    if (this._halted || this._ctrlInWindow <= limit) return
-    this._overrunAt = at
-    this._overrunSignal = `control-plane rate exceeded ${limit}/s`
-    this.detach()
-    this._host.onOverrun(at, this._overrunSignal)
-  }
-
   /* ── draft loading ────────────────────────────────────────────────────── */
 
   /**
@@ -1396,8 +1268,14 @@ export class RealmObserver {
   }
 
   private _bufferPending(c: Connection, chunk: StreamChunk): void {
-    const cap = this._o.config.limits.dormantRingBytes
-    if (c.pendingBytes + chunk.data.byteLength > cap) {
+    if (!this._pendingRoom(c, chunk.data.byteLength)) return
+    c.pendingBytes += chunk.data.byteLength
+    c.pending.push({ ...chunk, data: chunk.data.slice() })
+  }
+
+  /** Whether `n` more bytes fit the pre-draft buffer. A chunk that does not is counted. */
+  private _pendingRoom(c: Connection, n: number): boolean {
+    if (c.pendingBytes + n > this._o.config.limits.dormantRingBytes) {
       if (c.awaitingSetup) {
         // The pre-draft buffer filled and SETUP never named a version. Waiting
         // longer costs memory for a connection that will not be parsed, so this
@@ -1405,16 +1283,15 @@ export class RealmObserver {
         // which is what it is: MoQT of some version this build could not
         // identify.
         this._giveUp(c, 'unsupported-protocol')
-        return
+        return false
       }
       // Counted, not silently truncated: a connection that lost its opening
       // seconds says so rather than looking like a short one.
       this._droppedRecords += 1
       this._sampledTypes.add('pre-draft-bytes')
-      return
+      return false
     }
-    c.pendingBytes += chunk.data.byteLength
-    c.pending.push({ ...chunk, data: chunk.data.slice() })
+    return true
   }
 
   /* ── the ring and the triggers ────────────────────────────────────────── */
@@ -1446,9 +1323,8 @@ export class RealmObserver {
    * observer was just handed, in arrival order, so every decoder starts at
    * the beginning of its control streams.
    *
-   * A connection missing here was refused by the transport cap; its bytes
-   * have nowhere to go. The skipped halves are installed after the replay,
-   * because a cut control stream's held prefix is itself on one of them.
+   * The skipped halves are installed after the replay, because a cut control
+   * stream's held prefix is itself on one of them.
    */
   private _adoptEarly(early: ReadonlyMap<string, EarlyConnection>): void {
     for (const [id, e] of early) {

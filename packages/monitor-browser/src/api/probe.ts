@@ -4,10 +4,11 @@
  *
  * A probe numbers, seals, stores and uploads nothing, and has no end of its
  * own. It transfers the frames it has written and the runs and marks its
- * realm recorded to the page at the end of any task that wrote a record that
- * is never dropped or saw a stream reset, and otherwise every
+ * realm recorded to the page at the end of any task that wrote a record not
+ * forwarded on the interval (see `batched`) or saw a stream reset, and
+ * otherwise every
  * {@link FORWARD_INTERVAL_MS}. A worker terminated without warning loses at
- * most the object timing and droppable records of that interval. The page
+ * most the object timing and the per-object records of that interval. The page
  * numbers the frames as it appends them, joins each run to the one it
  * continues, and seals them in its own bodies, once.
  *
@@ -26,7 +27,7 @@ import type { TriggerEvent } from '../recorder/index.js'
 import type { TransportHook } from '../transport/index.js'
 import type { ClockSource, DetailLevel, EscalateOptions, Mono, RollupRecord } from '../types.js'
 import { levelIndex, playerStall } from './defaults.js'
-import { armDormant, type DormantState, dormantPending } from './dormant.js'
+import { armDormant, type DormantState, dormantPending, dormantState } from './dormant.js'
 import { TRIGGER_CAPTURE_LEVEL } from './escalation.js'
 import type { FlightRecorderFeature } from './features.js'
 import {
@@ -41,7 +42,7 @@ import {
   linkMessage,
   type PageMessage,
 } from './link.js'
-import { droppable, type RealmConfig, RealmObserver } from './realm.js'
+import { batched, type RealmConfig, RealmObserver } from './realm.js'
 
 /** What a worker's build carries: its drafts, and the flight recorder when it has one. */
 export interface WorkerBuild {
@@ -58,18 +59,9 @@ export interface ProbePorts {
 
 const platformClock: ClockSource = { now: () => performance.now(), wall: () => Date.now() }
 
-/** Forwards a probe keeps count of separately while the page has not taken them in. */
-const MAX_UNHEARD = 64
-
-/** A forward the page had not taken in when it last gave the room, and what it will take of it. */
-interface Unheard {
-  readonly seq: number
-  readonly bytes: number
-}
-
 /**
- * Raw bytes a probe may hold, in `upload.byteThreshold`s: enough for a
- * forward's worth of raised detail, which the page packs.
+ * Raw bytes a probe holds before it forwards them, in `upload.byteThreshold`s:
+ * enough for a forward's worth of raised detail, which the page packs.
  */
 const RAW_CAP_THRESHOLDS = 128
 
@@ -117,11 +109,8 @@ export class ProbeRuntime {
   private _lastPost: Mono
   private _forwardHandle: unknown
   private _intervalHandle: unknown
-  /** The outbox room the page last gave this probe's flight dumps. */
-  private _room: number
   /** The last forward's `seq`. */
   private _seq = 0
-  private _unheard: Unheard[] = []
   /** Checks this worker's captured times for a clock break; its epoch is the page's. */
   private readonly _breaks = new BreakCheck()
   /** A break was seen and the page not told yet. */
@@ -158,7 +147,6 @@ export class ProbeRuntime {
     }
     this._level = linked.level
     this._capped = linked.capped === true
-    this._room = linked.room
     this._lastPost = this._clock.now()
     const threshold = linked.config.upload.byteThreshold
     this._plainMax = PART_THRESHOLDS * threshold
@@ -166,6 +154,7 @@ export class ProbeRuntime {
     this._nextConn = linked.connBase
     this._buffer = new FrameBuffer({
       maxPendingBytes: RAW_CAP_THRESHOLDS * threshold,
+      full: () => this._forward(),
       onInternalError: this._onError,
     })
   }
@@ -201,7 +190,7 @@ export class ProbeRuntime {
           json: (r, text) => {
             if (r.t === 'rollup') this._rollups.push(r)
             else buffer.json(r, text)
-            if (!droppable(r.t)) this._forwardSoon()
+            if (!batched(r.t)) this._forwardSoon()
           },
           raw: (b) => buffer.raw(b),
           get pendingBytes(): number {
@@ -225,16 +214,10 @@ export class ProbeRuntime {
         onStreamEnd: (end) => {
           if (end !== 'fin') this._forwardSoon()
         },
-        // The forward first: the page ends on the overrun without asking this probe again.
-        onOverrun: (at, signal) => {
-          this._forward()
-          this._call({ t: 'overrun', at: at - base, signal })
-        },
         onPressure: () => {},
         onBytes: () => {},
         clockCheck: (at) => this._clockCheck(at),
         flush: () => this._forward(),
-        dumpRoom: () => this._dumpRoom(),
         onError: this._onError,
       },
     })
@@ -253,21 +236,13 @@ export class ProbeRuntime {
   private _arm(first: boolean): void {
     this._base = undefined
     const open = (): void => this._call({ t: 'open' })
-    if (first && dormantPending()) open()
-    else this._dormant = armDormant(this._hook, open)
-  }
-
-  /**
-   * What a flight dump may take of the page's outbox: the room the page last
-   * gave, less what this probe has sent or holds that the page had not taken
-   * in by then. The page admits a dump's slices as it does every other body,
-   * pushing older ones out past its cap, so the dump has to fit before it is
-   * written.
-   */
-  private _dumpRoom(): number {
-    let owed = this._buffer.pendingBytes
-    for (const u of this._unheard) owed += u.bytes
-    return Math.max(0, this._room - owed)
+    if (first && dormantPending()) {
+      dormantState()?.early.unbound()
+      open()
+    } else {
+      this._dormant = armDormant(this._hook, open)
+      this._dormant.early.unbound()
+    }
   }
 
   get ids(): { sessionId: string; instanceId: string } {
@@ -443,18 +418,6 @@ export class ProbeRuntime {
   private _post(message: Omit<ForwardMessage, 'seq'>, transfer: Transferable[]): void {
     if (this._stopped) return
     const seq = ++this._seq
-    // Bytes forwarded that the page has not yet taken in.
-    let bytes = 0
-    for (const p of message.parts ?? []) bytes += p.byteLength
-    if (bytes > 0) {
-      this._unheard.push({ seq, bytes })
-      // A page that stops answering leaves this to grow; two merged under the
-      // later `seq` are owed until both are taken in.
-      if (this._unheard.length > MAX_UNHEARD) {
-        const [a, b] = this._unheard.splice(0, 2) as [Unheard, Unheard]
-        this._unheard.unshift({ seq: b.seq, bytes: a.bytes + b.bytes })
-      }
-    }
     try {
       this._port.postMessage(envelope({ ...message, seq }), transfer)
     } catch (err) {
@@ -494,9 +457,6 @@ export class ProbeRuntime {
       if (m.t === 'level') {
         this._level = m.level
         this._capped = m.capped === true
-      } else if (m.t === 'room') {
-        this._room = m.bytes
-        this._unheard = this._unheard.filter((u) => u.seq > m.upTo)
       } else if (m.t === 'forward') this._forward(m.last === true ? { last: true } : undefined)
       else if (m.t === 'dump') this._realm?.player(m.stall)
       else if (m.t === 'unlinked') this._stop()

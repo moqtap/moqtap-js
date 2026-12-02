@@ -12,10 +12,10 @@ import type { TimerSource } from './schedule.js'
  * The open frame stream, kept gzipped as it grows, so a buffer can be weighed
  * by what it costs on the wire and still leave the page at once.
  *
- * Raised detail writes a header per object, and those records compress twenty
- * to forty times over. Every body is a request of its own whatever its size,
- * so a body is sealed once what it holds comes to the threshold gzipped, not
- * raw.
+ * Records compress many times over: control messages about sixteen times,
+ * object headers twenty to forty. Every body is a request of its own whatever
+ * its size, so a body is sealed once what it holds comes to the threshold
+ * gzipped, not raw.
  *
  * The stream is gzipped in runs: a step's worth at a time, as it arrives, and
  * every {@link PackerOptions.merge} bytes of step runs once more as one, since
@@ -36,8 +36,8 @@ import type { TimerSource } from './schedule.js'
 const START_RATIO = 1
 /**
  * The least the buffer's weight takes the ratio to be. It keeps a buffer that
- * compresses unusually well from weighing so little that the pressure gate,
- * which works on weight, never sheds before the raw cap refuses.
+ * compresses unusually well from weighing so little that its raw size, not
+ * its weight, is what seals it.
  */
 export const PACK_MIN_RATIO = 1 / 16
 

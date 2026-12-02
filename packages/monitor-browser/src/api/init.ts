@@ -415,9 +415,7 @@ export function initWith(
       if (options.store !== undefined) store = options.store
       else if (options.persist === false || persistence === undefined) store = null
       else {
-        store = await persistence.open(DB_NAME, resolved.storage.quotaBytes, {
-          onInternalError: onError,
-        })
+        store = await persistence.open(DB_NAME, { onInternalError: onError })
       }
 
       // Armed: the session begins with the first WebTransport, and nothing

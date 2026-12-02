@@ -23,7 +23,7 @@ import {
 } from '../api/link.js'
 import type { ConnectionSnapshot, ConnectionState } from '../api/realm.js'
 import type { LinkEvent, MessageTarget } from '../api/session.js'
-import type { Mono } from '../types.js'
+import type { Limits, Mono } from '../types.js'
 
 /** One `linkWorker()` call. */
 interface Link {
@@ -35,8 +35,6 @@ interface Link {
   ready: boolean
   /** Records the probe reported dropped, cumulative. */
   dropped: number
-  /** The probe's last forward this page has taken in, by its `seq`. */
-  seq: number
   /** Its open connections as of the last forward. */
   conns: readonly ConnectionSnapshot[]
   /** Connections the page reported closed on the worker's behalf. */
@@ -45,8 +43,6 @@ interface Link {
   origin: number
   /** `terminate()` was called on it: gone for good, whatever arrives after. */
   terminated: boolean
-  /** It reported an overrun after its last forward: it has nothing more to send. */
-  overran: boolean
   /** Its hello said it answers the page's last call. */
   answersLast: boolean
   timeout: unknown
@@ -93,12 +89,10 @@ class Links implements WorkerLinks {
       lastHeard: this._host.clock.now(),
       ready: false,
       dropped: 0,
-      seq: 0,
       conns: [],
       closed: new Set(),
       origin: 0,
       terminated: false,
-      overran: false,
       answersLast: false,
       timeout: undefined,
       onHello: undefined,
@@ -158,8 +152,7 @@ class Links implements WorkerLinks {
   lastForwards(ms: number): Promise<void> | null {
     if (this._last !== null) return this._lastDone
     const asked = this._links.filter(
-      (l) =>
-        l.port !== null && l.state === 'linked' && l.answersLast && !l.terminated && !l.overran,
+      (l) => l.port !== null && l.state === 'linked' && l.answersLast && !l.terminated,
     )
     if (asked.length === 0) return null
     this._lastDone = new Promise<void>((resolve) => {
@@ -200,26 +193,6 @@ class Links implements WorkerLinks {
     return n
   }
 
-  tellRoom(): void {
-    for (const l of this._links) this._tellRoom(l)
-  }
-
-  /**
-   * What `link`'s flight dumps may take, as of the forwards it has taken in.
-   * A body admitted mid-forward is in the room already while the forward is
-   * not yet in `seq`, so the probe counts it twice: never once too few.
-   */
-  private _tellRoom(link: Link): void {
-    if (link.port === null || link.terminated) return
-    try {
-      link.port.postMessage(
-        envelope<PageMessage>({ t: 'room', bytes: this._owner.room(), upTo: link.seq }),
-      )
-    } catch (err) {
-      this._host.onError(err)
-    }
-  }
-
   /**
    * The session began. Every link, gone ones included, reports into its
    * recording runtime from now: a worker silent past the limit is linked
@@ -254,7 +227,6 @@ class Links implements WorkerLinks {
       }
     }
     if (!owner.armed && this._links.length > 0) this._startTimer()
-    this.tellRoom()
   }
 
   teardown(): void {
@@ -291,11 +263,11 @@ class Links implements WorkerLinks {
       connBase: (this._links.indexOf(link) + 1) * CONN_SPACE,
       level: owner.level,
       ...(owner.capped ? { capped: true as const } : {}),
-      room: owner.room(),
+      room: Number.MAX_SAFE_INTEGER,
       config: {
         metrics: config.metrics,
         flightRecorder: config.flightRecorder,
-        limits: config.limits,
+        limits: withLegacyLimits(config.limits),
         privacy: config.privacy,
         upload: config.upload,
         context: owner.context(),
@@ -308,8 +280,6 @@ class Links implements WorkerLinks {
       return
     }
     this._heard(link)
-    // One more probe shares the room.
-    this.tellRoom()
   }
 
   private _fromProbe(link: Link, data: unknown): void {
@@ -343,10 +313,6 @@ class Links implements WorkerLinks {
           return
         case 'trigger':
           owner.trigger(m.kind, m.at, m.key)
-          return
-        case 'overrun':
-          link.overran = true
-          owner.overrun(m.at, m.signal)
           return
       }
     } catch (err) {
@@ -404,11 +370,10 @@ class Links implements WorkerLinks {
       owner.connClosed()
     }
     if (m.brk === true) owner.clockBreak()
-    if (typeof m.seq === 'number' && m.seq > link.seq) link.seq = m.seq
     if (m.closing === true) {
       link.terminated = true
       this._workerGone(link)
-    } else this._tellRoom(link)
+    }
     if (m.last === true) this._answered(link)
   }
 
@@ -504,6 +469,14 @@ class Links implements WorkerLinks {
     }
     this._timer = this._host.timer(run, HEARTBEAT_MS)
   }
+}
+
+/**
+ * A worker on 0.15.2 or earlier stops recording when its control plane
+ * passes `controlRatePerSec` a second, and reads a missing one as zero.
+ */
+function withLegacyLimits(l: Limits): Limits {
+  return { ...l, controlRatePerSec: Number.MAX_SAFE_INTEGER } as Limits
 }
 
 const noteOf = (s: ConnectionSnapshot): ConnNote => ({

@@ -99,7 +99,7 @@
     "MQ1112": {
       "summary": "unknown config key; ignored",
       "value": "none",
-      "detail": "A top-level key on the config object is not one `CollectorConfig` accepts. It is ignored, and reported because a config typo is otherwise completely silent — `detial: 'headers'` type-checks against an excess-property check only at a literal call site, and not at all when the object arrives from JSON."
+      "detail": "A top-level key on the config object, or a key in `limits`, is not one `CollectorConfig` accepts. It is ignored, and reported because a config typo is otherwise completely silent — `detial: 'headers'` type-checks against an excess-property check only at a literal call site, and not at all when the object arrives from JSON."
     },
     "MQ1113": {
       "retired": true,

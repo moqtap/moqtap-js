@@ -616,18 +616,19 @@ export function batchJson(b: BatchV2): BatchRecord {
 const RSEQ_PREFIX = new TextEncoder().encode(',"rseq":')
 
 /**
- * A JSON frame's payload with `"rseq": n` added as its last field. The
- * payload is a JSON object with at least one field, as every record is.
+ * A JSON frame's payload with `"rseq": n` added as its last field, `head`
+ * bytes into a new array. The payload is a JSON object with at least one
+ * field, as every record is.
  */
-export function withRseq(payload: Uint8Array, rseq: number): Uint8Array {
-  const digits = new TextEncoder().encode(String(rseq))
-  const out = new Uint8Array(payload.byteLength + RSEQ_PREFIX.byteLength + digits.byteLength)
-  out.set(payload.subarray(0, payload.byteLength - 1), 0)
-  let at = payload.byteLength - 1
+export function withRseq(payload: Uint8Array, rseq: number, head = 0): Uint8Array {
+  const digits = String(rseq)
+  const n = payload.byteLength - 1
+  const out = new Uint8Array(head + n + RSEQ_PREFIX.byteLength + digits.length + 1)
+  out.set(payload.subarray(0, n), head)
+  let at = head + n
   out.set(RSEQ_PREFIX, at)
   at += RSEQ_PREFIX.byteLength
-  out.set(digits, at)
-  at += digits.byteLength
+  for (let i = 0; i < digits.length; i += 1) out[at++] = digits.charCodeAt(i)
   out[at] = 0x7d
   return out
 }

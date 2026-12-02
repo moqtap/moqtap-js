@@ -100,7 +100,7 @@ export type RingFactory = (maxBytes: number) => Ring
 export interface RecorderDeps {
   readonly config: RealmConfig['flightRecorder']
   readonly sink: RecordSink
-  /** A dump's slices, in order: admitted or shed whole. */
+  /** A dump's slices, in order, written whole. */
   readonly dump: (slices: readonly FlightRecord[]) => void
   /** Encoded bytes one slice of a dump may come to. */
   readonly sliceBytes: number
@@ -215,14 +215,10 @@ export interface LinkOwner {
   trigger(kind: TriggerKind, at: Mono, key?: BucketKey): void
   /** A worker linked whose build carries no flight recorder. */
   recorderMissing(): void
-  /** A probe's control plane outran it, `at` on this session's clock. */
-  overrun(at: Mono, signal: string): void
   json(r: EnvelopeRecord): void
   relNow(): Mono
   /** Now, as device µs on the runs' clock. */
   nowUs(): number
-  /** The outbox room one probe's flight dumps may take now. */
-  room(): number
 }
 
 /** The page's workers. One set serves the page load. */
@@ -235,8 +231,6 @@ export interface WorkerLinks {
   broadcast(m: PageMessage): void
   /** Probes that can still forward a flight dump. */
   linked(): number
-  /** Tell each probe the outbox room its flight dumps may take now. */
-  tellRoom(): void
   /**
    * Ask every linked probe, silent ones aside, for its last forward. Resolves
    * once each has answered or is gone, or after `ms`; `null` with none to ask.
@@ -251,7 +245,7 @@ export interface WorkerLinks {
 
 /** IndexedDB, and the Web Locks that keep one page load from sweeping another's bodies. */
 export interface Persistence {
-  open(name: string, quotaBytes: number, opts: ChunkStoreOptions): Promise<ChunkStore | null>
+  open(name: string, opts: ChunkStoreOptions): Promise<ChunkStore | null>
   platformLocks(): LockManagerLike | undefined
   hold(
     locks: LockManagerLike | undefined,

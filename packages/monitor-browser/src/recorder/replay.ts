@@ -104,9 +104,8 @@ export const DEFAULT_SLICE_BYTES = 32 * 1024
  * A dump goes out in one go at the moment the network is worst. Jittered
  * arrival times compress far worse than evenly spaced ones, a slice about 4×
  * in the tests, so 24 slices is ~190 KB on the wire for ~19,000 objects. It is
- * also what keeps a worker's whole dump inside the raw buffer its probe holds:
- * the droppable gate admits a dump only below 96 thresholds of raw frames, and
- * the probe's buffer holds 128.
+ * also what keeps a worker's whole dump inside the 128 thresholds of raw
+ * frames its probe holds before it forwards them.
  */
 export const DUMP_MAX_SLICES = 24
 
@@ -705,8 +704,8 @@ export interface FlightRecorderOptions {
   /** Encoded bytes a whole dump may come to. Default {@link DUMP_MAX_SLICES} slices. */
   readonly maxBytes?: number
   /**
-   * Where a dump's slices go, all at once and in order, so the host can admit
-   * or shed the dump whole. Default: each one into {@link sink}.
+   * Where a dump's slices go, all at once and in order. Default: each one into
+   * {@link sink}.
    */
   readonly dump?: (slices: readonly FlightRecord[]) => void
 }

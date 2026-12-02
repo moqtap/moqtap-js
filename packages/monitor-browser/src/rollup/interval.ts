@@ -219,7 +219,8 @@ export class RollupEngine implements CountingSink, MedianSource {
    *
    * `e.bytes` is a borrowed view and is passed straight through: the frame
    * writer behind {@link RecordSink.raw} copies. Copying here as well would
-   * double the cost of the one path rate-limited at 5,000 frames/s.
+   * double the cost of the control path, which runs at whatever rate the relay
+   * sends.
    */
   onControlFrame(e: ControlFrameEvent): void {
     const n = e.bytes.length

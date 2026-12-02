@@ -1,7 +1,7 @@
 ---
 title: "@moqtap/monitor-browser"
 description: Measure MoQT delivery health from real viewers' browsers. Per-track stalls, gaps, cadence and control latency, with no change to your player code.
-version: 0.15.2
+version: 0.16.0
 ---
 
 **Measure MoQT delivery health from real viewers' browsers.**
@@ -72,9 +72,9 @@ subscribe exchanges. Objects that arrived before `init()` are counted as `early.
 - **Connection**: one `WebTransport`, in the page or in a linked worker, from its construction to
   its end. A connection that fails to open is still reported, in the session its attempt began
   or joined. Its end is reported when it is known: closed by your code or the relay, failed, the
-  page unloading, or `terminate()` or `self.close()` on the worker hosting it. `end()`,
-  `discard()` and an overrun stop recording without ending the transport, so they report no end
-  for the connections still open.
+  page unloading, or `terminate()` or `self.close()` on the worker hosting it. `end()` and
+  `discard()` stop recording without ending the transport, so they report no end for the
+  connections still open.
 
 A page that never constructs a `WebTransport` has no session: it records, stores and uploads
 nothing, and isn't counted.
@@ -383,9 +383,6 @@ opens.
 | `headers+sizes` | Also each object's payload size |
 | `headers+data` | The same as `headers+sizes`: payloads never leave the device |
 
-If uploads fall behind, per-object records are dropped first, and the session records how many
-were dropped.
-
 Any level above `baseline` counts as elevated time, toward your plan's recording minutes (see
 [Budget and plan limits](#budget-and-plan-limits)). `detail` set above `baseline` in `init()`
 counts for the whole session.
@@ -535,23 +532,23 @@ init({
 | `context` | empty | `actorId`, `contentId`, `environment`, `release`, `tags`. |
 | `detail` | `'baseline'` | The level the whole session runs at. See [Detail levels](#detail-levels). |
 | `metrics.intervalMs` | `10000` | How often a rollup closes, at the latest. |
-| `metrics.maxTracks` | `1024` | Tracks followed per session. Tracks over the limit are counted, not silently dropped. |
+| `metrics.maxTracks` | `1024` | Tracks followed per connection. Tracks over the limit are counted, not silently dropped. |
 | `flightRecorder.depth` | `'32MB'` | Memory the recorder may use, per page or worker that opens a `WebTransport`. |
 | `flightRecorder.triggers` | none | `player`, `cadence`, `gap` (or `stall`). All off unless listed. |
 | `flightRecorder.windowMs` | `15000` | How long a trigger's capture window stays open without `resolve()`. |
 | `budget.elevatedMinutes` | `60` | Elevated time allowed per page load. When it's used up the page load drops to `baseline` and refuses further escalation. |
 | `upload.intervalMs` | `60000` | Upload at least this often. |
-| `upload.byteThreshold` | `32768` | Upload early once this many bytes are waiting. While detail is raised they are counted gzipped, and one upload holds at most 64 times this uncompressed. |
+| `upload.byteThreshold` | `32768` | Upload early once this many bytes are waiting, counted gzipped where `CompressionStream` exists and the entry carries `escalation`. One upload holds at most 64 times this uncompressed, and is never larger than 96 KB. |
 | `upload.earlyFlushesMs` | `[45000]` | Extra uploads at these offsets after the page load's first `WebTransport`. |
 | `upload.maxAttempts` | `5` | Attempts per upload round. An upload that runs out of attempts stays queued and is retried. |
 | `upload.timeoutMs` | `10000` | How long one upload request may go unanswered. |
 | `upload.drainDeadlineMs` | `2000` | How long `flush()` and `end()` wait for uploads to finish. |
 | `upload.timing` | `'object'` | `'object'` sends each object's start, end and size; `'group'` sends one time and one byte count per run of objects, which uploads less. Insight may switch it to `'group'`, but never switches your `'group'` to `'object'`. |
-| `storage.quotaBytes` | `8388608` | Space in IndexedDB for data waiting to upload. |
+| `storage.quotaBytes` | `8388608` | Memory held for data waiting to upload. Past it, data already stored in IndexedDB is released from memory and read back when its turn to send comes. |
 | `privacy.maskAuthParams` | `true` | Mask authorization tokens before anything is stored or sent. |
 | `privacy.hashActorId` | `false` | Send a hash of `actorId` instead of the value. |
 | `limits.linkTimeoutMs` | `5000` | How long a worker waits for the page to link it. |
-| `limits.*` | see `DEFAULTS` | Safety caps: concurrent transports (8), control messages per second (5,000), the pre-`init()` buffer (1 MB). |
+| `limits.*` | see `DEFAULTS` | Safety caps: the pre-`init()` and pre-draft buffers (1 MB) and header slack per stream (4 KB). |
 | `onInternalError` | none | Receives configuration problems and internal errors. The collector never throws into your code after `init()` returns. |
 | `clock` | none | A clock of your own that is synchronised to UTC, such as one fed by PTP: a function returning `{ nowMs, errorMs }`, UTC milliseconds and the bound on their error. Read at every upload. Insight uses it only to compare two times that both come from such a clock. |
 
@@ -565,10 +562,11 @@ is open, every upload that is due is sent, even with nothing new recorded; with 
 upload with nothing to send is skipped.
 
 Data that can't be sent is kept in IndexedDB (database `moqtap-collector`) and sent from the
-next page load on the same origin that constructs a `WebTransport`. A page load that constructs
-none sends nothing. What the page holds as it closes is also kept in `localStorage`, under keys
-starting `moqtap-collector:unload:`, until the next page load moves it to IndexedDB. Each page
-load keeps at most 512 K characters there. If ingest is unreachable, slow or failing, your player isn't affected.
+next page load on the same origin that constructs a `WebTransport`. It is limited only by the
+browser's storage quota: when the browser refuses a write for quota, the oldest stored data is
+removed to make room. A page load that constructs none sends nothing. What the page holds as
+it closes is also kept in `localStorage`, under keys starting `moqtap-collector:unload:`, until
+the next page load moves it to IndexedDB. Each page load keeps at most 512 K characters there. If ingest is unreachable, slow or failing, your player isn't affected.
 
 Workers use neither the network nor storage. Everything they record is uploaded by the page.
 
@@ -612,13 +610,13 @@ and `gzip -9` (`bun run size` in the package):
 
 | What the browser downloads | gzipped |
 |---|---:|
-| `@moqtap/monitor-browser`: every draft, every feature | 91.7 KB |
-| `@moqtap/monitor-browser/draftNN`: one draft, every feature | 68.7–72.8 KB |
-| `@moqtap/monitor-browser/draftNN/thin`: one draft, no optional feature | 55.2–59.3 KB |
-| `compose({ features: [workers] })`: a page whose connections are in a worker | 30.1 KB |
-| `@moqtap/monitor-browser/worker`: every draft, in a worker | 63.9 KB |
-| `@moqtap/monitor-browser/draftNN/worker`: one draft, in a worker | 41.0–45.1 KB |
-| `@moqtap/monitor-browser/draftNN/thin/worker`: one draft, no flight recorder | 36.1–40.1 KB |
+| `@moqtap/monitor-browser`: every draft, every feature | 91.5 KB |
+| `@moqtap/monitor-browser/draftNN`: one draft, every feature | 68.4–72.6 KB |
+| `@moqtap/monitor-browser/draftNN/thin`: one draft, no optional feature | 54.8–59.0 KB |
+| `compose({ features: [workers] })`: a page whose connections are in a worker | 30.0 KB |
+| `@moqtap/monitor-browser/worker`: every draft, in a worker | 63.4 KB |
+| `@moqtap/monitor-browser/draftNN/worker`: one draft, in a worker | 40.5–44.6 KB |
+| `@moqtap/monitor-browser/draftNN/thin/worker`: one draft, no flight recorder | 35.6–39.7 KB |
 
 The optional features are:
 

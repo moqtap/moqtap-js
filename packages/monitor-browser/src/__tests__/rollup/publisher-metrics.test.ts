@@ -7,7 +7,7 @@
  * left over:
  *
  *  - `grp.openMs` is built from per-object arrival times, which reach ingest
- *    only inside `hdr`, and `hdr` is elevated-only and droppable.
+ *    only inside `hdr`, and `hdr` is elevated-only.
  *  - `pub.blockedMs` is `writer.ready` timing: a local scheduling fact that no
  *    byte on the wire records.
  *  - `pub.ackedBytes` lives in the QUIC stack between the two peers and never

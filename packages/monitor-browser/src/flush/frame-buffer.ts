@@ -9,8 +9,8 @@ import {
 import type { EncodedFacts, RecordRefs } from './emitter.js'
 
 /**
- * A capped, unsealed frame stream: records go in as frames and come out as
- * bytes, unsealed and unkeyed.
+ * An unsealed frame stream: records go in as frames and come out as bytes,
+ * unsealed and unkeyed.
  *
  * In the page every record is numbered as it goes in: `rseq` is its last
  * field, taken from the emitter, and its bytes never change after. A worker's
@@ -22,13 +22,15 @@ import type { EncodedFacts, RecordRefs } from './emitter.js'
 
 export interface FrameBufferOptions {
   /**
-   * Hard cap on the unsealed frame stream. Without it the buffer is unbounded
-   * between takes, and a session whose seals are failing grows until the tab
-   * dies, taking the page with it. Over the cap it drops and says so.
-   * Default: eight times the 32 KB threshold. A function is read at every
-   * write, for a buffer whose cap follows the detail level.
+   * The most the unsealed frame stream holds. A write that would pass it
+   * calls {@link full} first; with no `full`, or when what is buffered could
+   * not be taken out, the write is refused and counted. Default: eight times
+   * the 32 KB threshold. A function is read at every write, for a buffer
+   * whose cap follows the detail level.
    */
   readonly maxPendingBytes?: number | (() => number)
+  /** Seal or forward what is buffered, synchronously, so a write can follow. */
+  readonly full?: () => void
   readonly onInternalError?: (err: unknown) => void
   /** Numbers each record. Absent in a worker's probe, whose page numbers them. */
   readonly rseq?: () => number
@@ -43,6 +45,7 @@ export class FrameBuffer implements RecordSink {
   private readonly _onError: ((err: unknown) => void) | undefined
   private readonly _rseq: (() => number) | undefined
   private readonly _onRelease: ((refs: RecordRefs) => void) | undefined
+  private readonly _onFull: (() => void) | undefined
 
   private _writer = new FrameWriter()
   private _droppedRecords = 0
@@ -64,6 +67,7 @@ export class FrameBuffer implements RecordSink {
     this._onError = opts.onInternalError
     this._rseq = opts.rseq
     this._onRelease = opts.onRelease
+    this._onFull = opts.full
   }
 
   /** Bytes buffered in the open frame stream, not counting the batch frame. */
@@ -83,13 +87,14 @@ export class FrameBuffer implements RecordSink {
     return this._takes
   }
 
-  /** Records refused because the buffer was already at its cap. */
+  /** Records refused because the buffer was at its cap and could not be emptied. */
   get droppedRecords(): number {
     return this._droppedRecords
   }
 
   /** With `text`, `r`'s `JSON.stringify` already written, and `r` need carry only `t` and `c`. */
   json(r: EnvelopeRecord, text?: string): void {
+    if (this._writer.byteLength >= this._maxPending()) this._emptyForWrite()
     if (this._writer.byteLength >= this._maxPending()) {
       this._droppedRecords += 1
       // A `ctrl` record is meaningless without the raw frame that follows it,
@@ -136,13 +141,18 @@ export class FrameBuffer implements RecordSink {
    * Whole frames a worker encoded, appended and, in the page, numbered. `cs`
    * is the connection each JSON frame's record names, or -1.
    *
-   * Refused whole when they would take the buffer past its cap: splitting them
-   * could separate a `ctrl` record from its raw frame. Returns whether they
-   * were taken, so the caller can count the refused records as dropped.
+   * Taken whole, never split: that could separate a `ctrl` record from its
+   * raw frame. Past the cap, what is buffered is taken out first, and then
+   * the frames go in whatever their size: they are in memory already. With
+   * no `full`, they are refused instead. Returns whether they were taken, so
+   * the caller can count the refused records as dropped.
    */
   append(frames: Uint8Array, count: number, cs: readonly number[]): boolean {
     if (count === 0) return true
-    if (this._writer.byteLength + frames.byteLength > this._maxPending()) return false
+    if (this._writer.byteLength + frames.byteLength > this._maxPending()) {
+      if (this._onFull === undefined) return false
+      this._emptyForWrite()
+    }
     if (this._rseq === undefined) {
       this._writer.append(frames, count)
       for (const c of cs) this._cs.push(c)
@@ -177,6 +187,16 @@ export class FrameBuffer implements RecordSink {
     if (f.count === 0) return
     this._writer.append(f.frames, f.count)
     for (const r of f.records) this._push(r.rseq, r.refs)
+  }
+
+  /** Past the cap: the owner seals or forwards what is buffered. */
+  private _emptyForWrite(): void {
+    if (this._onFull === undefined || this._writer.frameCount === 0) return
+    try {
+      this._onFull()
+    } catch (err) {
+      this._onError?.(err)
+    }
   }
 
   /**
@@ -291,10 +311,8 @@ function connRefs(c: number): RecordRefs | null {
 
 /** One JSON frame with `rseq` as its record's last field. */
 function numbered(frame: Uint8Array, rseq: number): Uint8Array {
-  const payload = withRseq(frame.subarray(4), rseq)
-  const out = new Uint8Array(4 + payload.byteLength)
-  new DataView(out.buffer).setUint32(0, payload.byteLength, false)
-  out.set(payload, 4)
+  const out = withRseq(frame.subarray(4), rseq, 4)
+  new DataView(out.buffer).setUint32(0, out.byteLength - 4, false)
   return out
 }
 

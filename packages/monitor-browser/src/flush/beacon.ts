@@ -75,6 +75,9 @@ export interface SendTailOptions {
 /** The "caps around 64 KB". */
 export const BEACON_MAX_BYTES = 64 * 1024
 
+/** The largest body ingest takes. A larger one is refused, and its records with it. */
+export const INGEST_MAX_BYTES = 96 * 1024
+
 /**
  * Hand the tail to the platform. Returns which mechanism accepted it for
  * delivery — never whether it arrived, which nothing on this path can know.

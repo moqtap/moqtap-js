@@ -40,6 +40,7 @@ import {
   Emitter,
   FlushQueue,
   FlushSchedule,
+  INGEST_MAX_BYTES,
   type LockManagerLike,
   type Packer,
   ReleasePacer,
@@ -193,15 +194,16 @@ const PACK_MERGE_THRESHOLDS = 8
 const PACK_REST_STORED = 3 / 4
 
 /**
- * The raw cap of a buffer weighed compressed, in `upload.byteThreshold`s. The
- * pressure gate sheds droppable records at six thresholds of weight, which at
- * the least ratio a weight assumes (`PACK_MIN_RATIO`, 1/16) is 96 raw, so the
- * gate always gives way before the cap refuses a record that must not be lost.
+ * The raw size at which a buffer weighed compressed is sealed at once, in
+ * `upload.byteThreshold`s, whatever the schedule says.
  */
 const PACKED_CAP_THRESHOLDS = 128
 
-/** The raw cap of a buffer weighed raw, in `upload.byteThreshold`s. */
+/** The raw size at which a buffer weighed raw is sealed at once, in `upload.byteThreshold`s. */
 const RAW_CAP_THRESHOLDS = 8
+
+/** A parked body's bytes while its stored copy stands in for them. */
+const PARKED = new Uint8Array(0)
 
 /** How old a stored body must be before a page without Web Locks takes it as left behind. */
 const SWEEP_AGE_INTERVALS = 3
@@ -250,10 +252,8 @@ export class CollectorRuntime {
   private readonly _customRollup: { tick(now: Mono): void } | null
   private readonly _queue: FlushQueue
   private readonly _schedule: FlushSchedule
-  /** The buffer gzipped as it grows, while detail is raised; `null` in a build that cannot raise it. */
+  /** The buffer gzipped as it grows; `null` in a build without the escalation feature. */
   private readonly _packer: Packer | null
-  /** Whether the buffer's raw cap is the wide one; see {@link _cap}. */
-  private _wideCap = false
   private readonly _pacer: ReleasePacer
   private readonly _uploader: Uploader
   private readonly _meter: UsageMeter
@@ -274,10 +274,14 @@ export class CollectorRuntime {
   private _outbox: Chunk[] = []
   /** The body whose upload is under way, if any. */
   private _sending: Chunk | null = null
+  /** The body the release loop is readying to send next; never parked. */
+  private _next: Chunk | null = null
   /** Compression and the stored copy of each body, which a send waits for. */
   private readonly _prepared = new WeakMap<Chunk, Promise<void>>()
   /** Bodies already counted in `usage()`, so a body both beaconed and prepared counts once. */
   private readonly _metered = new WeakSet<Chunk>()
+  /** Bodies whose bytes were let go from memory: their stored copy is read back to send. */
+  private readonly _parked = new WeakSet<Chunk>()
   /** The page's emitter, shared with every session in the page. */
   private readonly _emitter: Emitter
   /** Runs and marks linked workers forwarded, until the next seal. */
@@ -305,8 +309,6 @@ export class CollectorRuntime {
   private _ended = false
   /** `end()` under way: the one promise every call returns. */
   private _ending: Promise<void> | null = null
-  /** An overrun is waiting for the probes' last forwards before it ends the instance. */
-  private _overran = false
   /** The probes' last forwards, asked for once. */
   private _lastAsk: Promise<void> | null = null
   private _discarded = false
@@ -325,7 +327,6 @@ export class CollectorRuntime {
   private _endBody: Chunk | null = null
   /** Bodies handed to the platform at `pagehide`, so a resumed unload sends each once. */
   private readonly _beaconed = new Set<Chunk>()
-  private _probeOverrun: Pick<EndCounters, 'overrunAt' | 'overrunSignal'> | undefined
 
   constructor(
     config: ResolvedConfig,
@@ -411,13 +412,12 @@ export class CollectorRuntime {
         timers: { setTimer: (fn, ms) => this._timer(fn, ms), clearTimer: (h) => this._cancel(h) },
         enabled: gzipSupported(),
         onBody: () => {
-          if (this._ended || !this._packs() || this._sealPacked() === null) return
-          this._schedule.sealed()
-          void this._drain()
+          if (this._ended || !this._packs()) return
+          if (this._schedule.restart(() => this._sealPacked()) !== null) void this._drain()
         },
         onFailed: (err) => {
           this._onError(err)
-          // Weighed raw from here on, as at baseline.
+          // Weighed raw from here on.
           this._schedule.noteBytes(this._queue.pendingBytes)
         },
       }) ?? null
@@ -466,11 +466,9 @@ export class CollectorRuntime {
                 this._schedule.ready(this._clock.now())
               },
               onConnClosed: () => this._sealNow(false),
-              onOverrun: () => this._overrun(),
               onPressure: (p) => this._pacer.notePressure(p),
               onBytes: (n) => this._buffered(n),
               flush: () => this._sealNow(false),
-              dumpRoom: () => this._dumpRoom(),
               onError: this._onError,
             },
           })
@@ -802,8 +800,6 @@ export class CollectorRuntime {
     const deadline = this.config.upload.drainDeadlineMs
     let drainMs = deadline
     try {
-      // An overrun may have ended the instance already; what it left unsent
-      // still drains, and the teardown still runs.
       if (this._armed && !this._ended) {
         this._ended = true
         this._broadcast({ t: 'unlinked' })
@@ -816,9 +812,8 @@ export class CollectorRuntime {
           // At least 1: a deadline of 0 is no deadline at all.
           drainMs = Math.max(1, Math.round(deadline - (this._clock.now() - started)))
         }
-        // An overrun may have ended the instance meanwhile.
         if (!this._ended) {
-          this._finish(this._overran ? 'overrun' : 'app')
+          this._finish('app')
           this._seal(true)
         }
       }
@@ -976,15 +971,7 @@ export class CollectorRuntime {
       begin: () => self._beginNow(),
       writeLink: (id, ev) => self._writeLink(id, ev),
       append: (frames, n, cs) => {
-        // Forwards can arrive faster than the byte seal they schedule runs:
-        // what the buffer cannot take on top of what it holds, it takes once
-        // that is sealed.
-        let taken = self._queue.append(frames, n, cs)
-        if (!taken && self._queue.frameCount > 0) {
-          if (self._seal() !== null) void self._drain()
-          taken = self._queue.append(frames, n, cs)
-        }
-        if (taken) self._buffered(frames.byteLength)
+        if (self._queue.append(frames, n, cs)) self._buffered(frames.byteLength)
         else self._forwardRefused += n
       },
       absorbRuns: (t) => {
@@ -1015,11 +1002,9 @@ export class CollectorRuntime {
         self._broadcastLevel()
       },
       recorderMissing: () => self._triggersUnrunnable(),
-      overrun: (at, signal) => self._overrun({ overrunAt: at, overrunSignal: signal }),
       json: (r) => self._sink.json(r),
       relNow: () => self._relNow(),
       nowUs: () => Math.floor(self._clock.now() * 1000),
-      room: () => self._probeRoom(),
     }
   })()
 
@@ -1190,7 +1175,6 @@ export class CollectorRuntime {
       finalSeq: this._queue.nextSeq,
       counters: {
         ...(this._realm?.counters() ?? NO_COUNTERS),
-        ...this._probeOverrun,
         chunksDropped: this._dropped(),
       },
     }
@@ -1205,32 +1189,6 @@ export class CollectorRuntime {
       this._forwardRefused +
       (this._links?.dropped() ?? 0)
     )
-  }
-
-  /**
-   * The control plane outran the collector, in this page or in a probe. Stop
-   * collecting rather than degrade: "a short honest record plus an explicit
-   * 'I stopped here' is defensible; a long one silently missing control
-   * messages is worse than nothing, because it will be trusted." The bodies
-   * already sealed still go out.
-   *
-   * A probe's overrun arrives with where and why, which only its own realm
-   * knows; the page's own is already on its realm's counters.
-   */
-  private _overrun(probe?: Pick<EndCounters, 'overrunAt' | 'overrunSignal'>): void {
-    if (this._ended || this._overran) return
-    this._overran = true
-    this._probeOverrun = probe
-    const end = (): void => {
-      if (this._ended) return
-      this._finish('overrun')
-      this._seal(true)
-      void this._drain()
-    }
-    this._realm?.detach()
-    const asked = this._askLast()
-    if (asked === null) end()
-    else void asked.then(end)
   }
 
   /**
@@ -1266,10 +1224,12 @@ export class CollectorRuntime {
   /**
    * Whether the object runs not yet written, the page's and its workers',
    * reach half the threshold: the most the part not yet gzipped may hold.
+   * Never more than a quarter of what ingest takes, so one record of them
+   * fits a body with room for its batch record.
    */
   private _runsOver(): boolean {
     const pending = (this._realm?.runs.pendingRunBytes ?? 0) + this._forwarded.pendingRunBytes
-    return pending >= this.config.upload.byteThreshold / 2
+    return pending >= Math.min(this.config.upload.byteThreshold / 2, INGEST_MAX_BYTES / 4)
   }
 
   /**
@@ -1333,9 +1293,9 @@ export class CollectorRuntime {
   /* ── sealing ──────────────────────────────────────────────────────────── */
 
   /**
-   * Whether the buffer is weighed by what it costs compressed. Only while
-   * detail is raised: headers are what fills a buffer quickly and compress
-   * well, and at baseline the threshold keeps its plain meaning.
+   * Whether the buffer is weighed by what it costs compressed. Every body is
+   * a request and a stored copy however small, and records compress many
+   * times over, so weighed raw a fast control plane seals many small bodies.
    */
   private _packs(): boolean {
     return this._packing() !== null
@@ -1344,25 +1304,18 @@ export class CollectorRuntime {
   /** The packer, while it weighs the buffer. */
   private _packing(): Packer | null {
     const p = this._packer
-    return p !== null && !p.failed && this._escalation.level !== 'baseline' ? p : null
+    return p !== null && !p.failed ? p : null
   }
 
-  /**
-   * The buffer's raw cap. Wide while it is weighed compressed, and after that
-   * until it is back under the narrow cap: the level falls before the record
-   * saying so is written and before the seal it asks for, and neither may be
-   * refused for what was buffered while detail was raised.
-   */
+  /** The buffer's raw size at which it seals at once: wide while it is weighed compressed. */
   private _cap(): number {
-    const t = this.config.upload.byteThreshold
-    if (this._packs()) this._wideCap = true
-    else if (this._wideCap && this._queue.pendingBytes < RAW_CAP_THRESHOLDS * t) {
-      this._wideCap = false
-    }
-    return (this._wideCap ? PACKED_CAP_THRESHOLDS : RAW_CAP_THRESHOLDS) * t
+    return (
+      (this._packs() ? PACKED_CAP_THRESHOLDS : RAW_CAP_THRESHOLDS) *
+      this.config.upload.byteThreshold
+    )
   }
 
-  /** The buffer's weight against the threshold and the pressure gate. */
+  /** The buffer's weight against the threshold. */
   private _weigh(): number {
     return this._packing()?.weigh() ?? this._queue.pendingBytes
   }
@@ -1398,22 +1351,30 @@ export class CollectorRuntime {
    * The packer's runs in front of the buffer that make a body, sealed as a
    * compressed body of their own, with the frames after them left buffered,
    * or stored behind them when they are every run and no more than `restMax`
-   * bytes. `null` when no run describes the front as it stands.
+   * bytes. `null` when no run describes the front as it stands, or when the
+   * runs come to more than ingest takes: the runs are discarded and the frames
+   * sealed raw within it.
    */
   private _sealPacked(restMax = -1, final = false): Chunk | null {
     if (this._discarded) return null
-    const packed = this._packer?.take(restMax) ?? null
-    if (packed === null) return null
-    let chunk: Chunk
+    const packer = this._packer
+    const packed = packer?.take(restMax) ?? null
+    if (packer === null || packed === null) return null
+    let chunk: Chunk | null
     try {
       chunk = this._queue.sealSegment(
         packed.segment,
         { final: final && packed.rest },
         packed,
         packed.rest,
+        INGEST_MAX_BYTES,
       )
     } catch (err) {
       this._onError(err)
+      return null
+    }
+    if (chunk === null) {
+      packer.clear()
       return null
     }
     this._admit(chunk)
@@ -1474,19 +1435,15 @@ export class CollectorRuntime {
       last = chunk
       if (this._queue.frameCount === 0) return chunk
     }
-    const piece = beacon
-      ? Math.min(
-          RAW_CAP_THRESHOLDS * t,
-          this.config.upload.beaconMaxBytes / 2,
-          BEACON_MAX_BYTES / 2,
-        )
-      : RAW_CAP_THRESHOLDS * t
+    const piece = Math.min(
+      RAW_CAP_THRESHOLDS * t,
+      INGEST_MAX_BYTES,
+      ...(beacon ? [this.config.upload.beaconMaxBytes / 2, BEACON_MAX_BYTES / 2] : []),
+    )
     while (this._queue.frameCount > 0) {
       let chunk: Chunk | null
       try {
-        chunk = this._queue.sealFront(piece, {
-          final: final && this._queue.pendingBytes <= piece,
-        })
+        chunk = this._queue.sealWithin(piece, { final })
       } catch (err) {
         this._onError(err)
         return last
@@ -1507,31 +1464,39 @@ export class CollectorRuntime {
     this._lastSealMono = this._clock.now()
     this._prepared.set(chunk, this._prepare(chunk))
     this._capOutbox()
-    // Less room now: a probe must not dump into what this body took.
-    this._links?.tellRoom()
   }
 
   private async _prepare(chunk: Chunk): Promise<void> {
     try {
       await compress(chunk)
       this._noteBytes(chunk)
-      if (this._store !== null && !this._discarded) await this._store.put(chunk, this._dest)
+      if (this._store !== null && !this._discarded) {
+        await this._store.put(chunk, this._dest)
+        this._capOutbox()
+      }
     } catch (err) {
       this._onError(err)
     }
   }
 
   /**
-   * Keep the outbox inside the storage quota. A body pushed out of memory is
-   * still sent later if a stored copy exists; without one it is lost, and the
-   * gap in the emitter's record numbers says so.
+   * Keep the outbox's bytes in memory under `storage.quotaBytes`, oldest
+   * first, by letting go of bodies whose copy IndexedDB holds: each is read
+   * back when its turn to send comes. A body with no stored copy stays in
+   * memory, however many there are.
    */
   private _capOutbox(): void {
+    const store = this._store
+    if (store === null || !store.durable) return
     let bytes = this._outboxBytes()
     const cap = this._outboxCap()
-    while (bytes > cap && this._outbox.length > 1) {
-      const dropped = this._outbox.shift() as Chunk
-      bytes -= dropped.bytes.byteLength
+    for (const c of this._outbox) {
+      if (bytes <= cap) return
+      if (c === this._sending || c === this._next) continue
+      if (this._parked.has(c) || !store.has(c.idempotencyKey)) continue
+      bytes -= c.bytes.byteLength
+      c.bytes = PARKED
+      this._parked.add(c)
     }
   }
 
@@ -1546,47 +1511,16 @@ export class CollectorRuntime {
   }
 
   /**
-   * What the page's own flight dumps may take: its share of what the outbox
-   * can still take before {@link _capOutbox} pushes a body out, and of what
-   * the store can before it evicts a copy. The page and each linked probe have
-   * a share apiece, so dumps in several realms at once still fit together.
+   * A parked body's bytes, read back from IndexedDB. False when the copy is
+   * gone: the browser evicted it, and the store counted that.
    */
-  private _dumpRoom(): number {
-    return this._roomShare(this._queue.pendingBytes)
-  }
-
-  /**
-   * A probe's share, as {@link _dumpRoom}. The probe hears it only after a
-   * forward or a seal, and in between the page's own records fill the buffer
-   * up to a body before it seals, so the buffer counts as a body at least.
-   */
-  private _probeRoom(): number {
-    return this._roomShare(Math.max(this._queue.pendingBytes, this.config.upload.byteThreshold))
-  }
-
-  /**
-   * One realm's share of the room left beside `pending` buffered bytes.
-   *
-   * The store's copies are shared with every tab and earlier page load on the
-   * origin, and a copy is the only one of a body pushed out of the outbox, so
-   * dump bodies stored past its quota would evict copies nothing else holds.
-   * The room is therefore also what the store has free, less the bodies in the
-   * outbox it has not stored yet. A store with no quota stores nothing and
-   * evicts nothing.
-   */
-  private _roomShare(pending: number): number {
-    let room = this._outboxCap() - this._outboxBytes() - pending
-    const store = this._store
-    if (store !== null && store.quota > 0) {
-      let unstored = 0
-      for (const c of this._outbox) if (!store.has(c.idempotencyKey)) unstored += c.bytes.byteLength
-      room = Math.min(room, store.quota - store.bytes - unstored - pending)
-    }
-    return Math.max(0, Math.floor(room / this._dumpShares()))
-  }
-
-  private _dumpShares(): number {
-    return 1 + (this._links?.linked() ?? 0)
+  private async _unpark(c: Chunk): Promise<boolean> {
+    if (!this._parked.has(c)) return true
+    const stored = await this._store?.get(c.idempotencyKey)
+    if (stored === undefined) return false
+    c.bytes = stored.bytes
+    this._parked.delete(c)
+    return true
   }
 
   private _noteBytes(c: Chunk): void {
@@ -1620,13 +1554,20 @@ export class CollectorRuntime {
     const signal = this._life.signal
     while (this._outbox.length > 0 && !signal.aborted) {
       const chunk = this._outbox[0] as Chunk
+      this._next = chunk
       await this._prepared.get(chunk)
+      if (!(await this._unpark(chunk))) {
+        const at = this._outbox.indexOf(chunk)
+        if (at !== -1) this._outbox.splice(at, 1)
+        continue
+      }
       if (!this._urgent) {
         const delay = this._pacer.nextReleaseDelayMs()
         if (delay > 0) await this._sleep(delay)
       }
       if (signal.aborted) return
       this._sending = chunk
+      this._next = null
       let outcome: UploadOutcome
       try {
         outcome = await this._uploader.send(chunk, signal, pageHidden())
@@ -1946,7 +1887,8 @@ export class CollectorRuntime {
       order.push(sending)
     }
     for (const chunk of order) {
-      if (this._beaconed.has(chunk)) continue
+      // A parked body is stored already; the next page load sends it.
+      if (this._beaconed.has(chunk) || this._parked.has(chunk)) continue
       const outcome = sendTail(this.config.endpoint, chunk.bytes, {
         maxBytes: Math.min(this.config.upload.beaconMaxBytes, BEACON_MAX_BYTES),
         apiKey: this.config.apiKey,

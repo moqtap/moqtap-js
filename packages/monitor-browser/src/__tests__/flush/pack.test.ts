@@ -7,7 +7,7 @@
 
 import { describe, expect, it } from 'vitest'
 import { type DeflateSegment, deflateSegment, readFrames } from '../../envelope/index.js'
-import { Emitter, FlushQueue } from '../../flush/index.js'
+import { type Chunk, Emitter, FlushQueue } from '../../flush/index.js'
 import { Packer, type PackerOptions, type TakenRuns } from '../../flush/pack.js'
 import type { NoteRecord } from '../../types.js'
 import { afterPreamble } from '../support/uploads.js'
@@ -53,7 +53,8 @@ function harness(over: Partial<PackerOptions> = {}) {
     },
     onBody: () => {
       const packed = packer.take()
-      if (packed !== null) bodies.push(queue.sealSegment(packed.segment, {}, packed).bytes)
+      if (packed !== null)
+        bodies.push((queue.sealSegment(packed.segment, {}, packed) as Chunk).bytes)
     },
     onFailed: (err) => {
       throw err
@@ -188,7 +189,12 @@ describe('Packer', () => {
     const body = h.packer.take(1 << 20)
     expect(body?.rest).toBe(true)
     const frames = h.queue.frameCount
-    const sealed = h.queue.sealSegment(body?.segment as DeflateSegment, {}, body as TakenRuns, true)
+    const sealed = h.queue.sealSegment(
+      body?.segment as DeflateSegment,
+      {},
+      body as TakenRuns,
+      true,
+    ) as Chunk
     expect(await gunzipFrames(sealed.bytes)).toBe(1 + frames)
     expect(h.queue.frameCount).toBe(0)
   })

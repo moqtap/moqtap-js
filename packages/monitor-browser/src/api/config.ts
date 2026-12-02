@@ -344,19 +344,11 @@ function limitsOf(v: unknown, report: (p: ConfigProblem) => void): Limits {
   const d = DEFAULTS.limits
   const l = bagOf(v, 'limits', report)
   if (l === null) return d
+  const known = Object.keys(d)
+  for (const k of Object.keys(l)) {
+    if (!known.includes(k)) report({ key: `limits.${k}`, code: MQ1112 })
+  }
   return Object.freeze({
-    maxConcurrentTransports: posInt(
-      l.maxConcurrentTransports,
-      d.maxConcurrentTransports,
-      'limits.maxConcurrentTransports',
-      report,
-    ),
-    controlRatePerSec: posInt(
-      l.controlRatePerSec,
-      d.controlRatePerSec,
-      'limits.controlRatePerSec',
-      report,
-    ),
     dormantRingBytes: posInt(
       l.dormantRingBytes,
       d.dormantRingBytes,

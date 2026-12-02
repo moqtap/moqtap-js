@@ -18,7 +18,7 @@
 
 import { describe, expect, it } from 'vitest'
 import { BODY_VERSION, writePreamble } from '../../envelope/body.js'
-import { FrameWriter, readFrames } from '../../envelope/index.js'
+import { FrameWriter, frontWithin, readFrames } from '../../envelope/index.js'
 import { type BatchRecord, type CtrlRecord, FRAME_RAW_FLAG, type NoteRecord } from '../../types.js'
 
 const DECODER = new TextDecoder()
@@ -233,5 +233,43 @@ describe('readFrames rejects a damaged stream rather than yielding its readable 
     w.json(ctrl)
     const body = concat(writePreamble({ version: BODY_VERSION, gzipped: false }), w.take())
     expect(() => [...readFrames(body)]).toThrow(/MQ2002/)
+  })
+})
+
+describe('frontWithin', () => {
+  /** Ten records, each `ctrl` and a 100-byte raw frame. */
+  function stream(): { bytes: Uint8Array; count: number; pair: number } {
+    const w = new FrameWriter()
+    for (let i = 0; i < 10; i += 1) {
+      w.json(ctrl)
+      w.raw(new Uint8Array(100))
+    }
+    const bytes = w.take()
+    return { bytes, count: 20, pair: bytes.byteLength / 10 }
+  }
+
+  it('takes the most whole records that fit, cut in front of a record', () => {
+    const { bytes, count, pair } = stream()
+    const span = frontWithin(bytes, count, 3 * pair + pair - 1)
+    expect(span.bytes.byteLength).toBe(3 * pair)
+    expect(span.count).toBe(6)
+    expect(frames(span.bytes).at(-1)?.raw).toBe(true)
+  })
+
+  it('takes exactly the room when records end there', () => {
+    const { bytes, count, pair } = stream()
+    expect(frontWithin(bytes, count, 4 * pair).bytes.byteLength).toBe(4 * pair)
+  })
+
+  it('takes everything when it fits', () => {
+    const { bytes, count } = stream()
+    expect(frontWithin(bytes, count, bytes.byteLength)).toEqual({ bytes, count })
+  })
+
+  it('takes the first record whole when it alone is longer than the room', () => {
+    const { bytes, count, pair } = stream()
+    const span = frontWithin(bytes, count, 10)
+    expect(span.bytes.byteLength).toBe(pair)
+    expect(span.count).toBe(2)
   })
 })

@@ -53,8 +53,6 @@ const chunk = (
   attempts: 0,
 })
 
-const MB = 1 << 20
-
 /** One session's stored bodies, oldest first, as a sweep would load them. */
 async function listOf(store: ChunkStore, sessionId: string): Promise<Chunk[]> {
   const out: Chunk[] = []
@@ -79,7 +77,7 @@ const patched = (inner: ChunkBackend, over: Partial<ChunkBackend>): ChunkBackend
 
 describe('ChunkStore, the backlog', () => {
   it('stores a chunk under the key it arrived with and hands it back byte for byte', async () => {
-    const store = await ChunkStore.open('db', MB, { backend: new MemoryBackend() })
+    const store = await ChunkStore.open('db', { backend: new MemoryBackend() })
     const c = chunk('s1', 0)
     expect(await store.put(c, DEST)).toBe(true)
 
@@ -93,7 +91,7 @@ describe('ChunkStore, the backlog', () => {
   })
 
   it('orders the backlog oldest first, whatever order the copies were written in', async () => {
-    const store = await ChunkStore.open('db', MB, { backend: new MemoryBackend() })
+    const store = await ChunkStore.open('db', { backend: new MemoryBackend() })
     await store.put(chunk('s1', 2), DEST)
     await store.put(chunk('s2', 0, 100, 1_500), DEST)
     await store.put(chunk('s1', 0), DEST)
@@ -108,7 +106,7 @@ describe('ChunkStore, the backlog', () => {
   })
 
   it('shows a destination only the bodies bound for it', async () => {
-    const store = await ChunkStore.open('db', MB, { backend: new MemoryBackend() })
+    const store = await ChunkStore.open('db', { backend: new MemoryBackend() })
     await store.put(chunk('s1', 0), DEST)
     await store.put(chunk('s2', 0), OTHER)
     await store.put(chunk('s3', 0), { endpoint: 'https://elsewhere.test/', keyHash: 'k1' })
@@ -119,11 +117,11 @@ describe('ChunkStore, the backlog', () => {
 
   it('survives a reload with the backlog intact — that is the whole point', async () => {
     const backend = new MemoryBackend()
-    const before = await ChunkStore.open('db', MB, { backend })
+    const before = await ChunkStore.open('db', { backend })
     await before.put(chunk('s1', 0), DEST)
     await before.put(chunk('s1', 1), DEST)
 
-    const after = await ChunkStore.open('db', MB, { backend })
+    const after = await ChunkStore.open('db', { backend })
     expect((await listOf(after, 's1')).map((c) => c.idempotencyKey)).toEqual(['s1:i1:0', 's1:i1:1'])
     expect(after.bytes).toBe(200)
   })
@@ -138,7 +136,7 @@ describe('ChunkStore, the backlog', () => {
       size: 100,
     } as unknown as ChunkIndexEntry
     const backend = patched(new MemoryBackend(), { loadIndex: async () => [legacy] })
-    const store = await ChunkStore.open('db', MB, { backend })
+    const store = await ChunkStore.open('db', { backend })
 
     const [row] = store.backlog(DEST)
     expect(row).toEqual({
@@ -155,7 +153,7 @@ describe('ChunkStore, the backlog', () => {
   })
 
   it('deletes by idempotency key, which is what an ingest confirmation names', async () => {
-    const store = await ChunkStore.open('db', MB, { backend: new MemoryBackend() })
+    const store = await ChunkStore.open('db', { backend: new MemoryBackend() })
     await store.put(chunk('s1', 0), DEST)
     await store.put(chunk('s1', 1), DEST)
 
@@ -174,7 +172,7 @@ describe('ChunkStore, the backlog', () => {
         return backend.get(k)
       },
     })
-    const store = await ChunkStore.open('db', MB, { backend: counted })
+    const store = await ChunkStore.open('db', { backend: counted })
     await store.put(chunk('s1', 1), DEST)
     await store.put(chunk('s1', 0), DEST)
 
@@ -187,14 +185,14 @@ describe('ChunkStore, the backlog', () => {
   })
 
   it('reports a body that is no longer there rather than a stale row', async () => {
-    const store = await ChunkStore.open('db', MB, { backend: new MemoryBackend() })
+    const store = await ChunkStore.open('db', { backend: new MemoryBackend() })
     await store.put(chunk('s1', 0), DEST)
     await store.delete('s1:i1:0')
     expect(await store.get('s1:i1:0')).toBeUndefined()
   })
 
   it('re-persisting the same chunk does not charge the quota twice', async () => {
-    const store = await ChunkStore.open('db', MB, { backend: new MemoryBackend() })
+    const store = await ChunkStore.open('db', { backend: new MemoryBackend() })
     await store.put(chunk('s1', 0), DEST)
     await store.put(chunk('s1', 0), DEST)
     expect(store.chunks).toBe(1)
@@ -204,7 +202,7 @@ describe('ChunkStore, the backlog', () => {
 
 describe('ChunkStore, session scoping', () => {
   it('clears one session and leaves another tab’s backlog alone', async () => {
-    const store = await ChunkStore.open('db', MB, { backend: new MemoryBackend() })
+    const store = await ChunkStore.open('db', { backend: new MemoryBackend() })
     await store.put(chunk('s1', 0), DEST)
     await store.put(chunk('s2', 0), DEST)
 
@@ -214,57 +212,82 @@ describe('ChunkStore, session scoping', () => {
   })
 })
 
-describe('ChunkStore, the quota', () => {
-  it('evicts oldest-first to stay inside the quota, and counts what it dropped', async () => {
-    const store = await ChunkStore.open('db', 250, { backend: new MemoryBackend() })
-    await store.put(chunk('s1', 0, 100, 1_000), DEST)
-    await store.put(chunk('s1', 1, 100, 2_000), DEST)
-    await store.put(chunk('s1', 2, 100, 3_000), DEST)
+/** A memory backend that refuses a write for quota past `limit` bytes, as a browser does. */
+class QuotaBackend extends MemoryBackend {
+  private _sizes = new Map<string, number>()
+  constructor(private readonly limit: number) {
+    super()
+  }
+  override put(entry: ChunkIndexEntry, c: Chunk): Promise<void> {
+    let used = 0
+    for (const [k, n] of this._sizes) if (k !== entry.key) used += n
+    if (used + c.bytes.byteLength > this.limit) {
+      return Promise.reject(new DOMException('quota', 'QuotaExceededError'))
+    }
+    this._sizes.set(entry.key, c.bytes.byteLength)
+    return super.put(entry, c)
+  }
+  override remove(key: string): Promise<void> {
+    this._sizes.delete(key)
+    return super.remove(key)
+  }
+}
 
-    expect((await listOf(store, 's1')).map((c) => c.seq)).toEqual([1, 2])
-    expect(store.evictedFifo).toBe(1)
-    expect(store.bytes).toBeLessThanOrEqual(250)
+describe('ChunkStore, the quota', () => {
+  it('keeps every body while the browser takes them: there is no quota of its own', async () => {
+    const store = await ChunkStore.open('db', { backend: new MemoryBackend() })
+    for (let i = 0; i < 200; i++) await store.put(chunk('s1', i, 64 * 1024, 1_000 + i), DEST)
+
+    expect(await listOf(store, 's1')).toHaveLength(200)
+    expect(store.evictedFifo).toBe(0)
   })
 
-  it('evicts across sessions, because the quota belongs to the origin and not to a session', async () => {
-    const store = await ChunkStore.open('db', 150, { backend: new MemoryBackend() })
+  it('evicts oldest-first, across sessions, only when the browser refuses a write for quota, and counts it', async () => {
+    const store = await ChunkStore.open('db', { backend: new QuotaBackend(250) })
     await store.put(chunk('s1', 0, 100, 1_000), DEST)
     await store.put(chunk('s2', 0, 100, 2_000), DEST)
+    expect(await store.put(chunk('s2', 1, 100, 3_000), DEST)).toBe(true)
 
     expect(await listOf(store, 's1')).toHaveLength(0)
-    expect(await listOf(store, 's2')).toHaveLength(1)
+    expect((await listOf(store, 's2')).map((c) => c.seq)).toEqual([0, 1])
+    expect(store.evictedFifo).toBe(1)
+    expect(store.writeFailures).toBe(0)
   })
 
-  it('refuses a body larger than the whole quota instead of emptying the backlog for it', async () => {
-    const store = await ChunkStore.open('db', 150, { backend: new MemoryBackend() })
+  it('counts a write failure when even an empty store cannot take the body', async () => {
+    const errors: unknown[] = []
+    const store = await ChunkStore.open('db', {
+      backend: new QuotaBackend(150),
+      onInternalError: (e) => errors.push(e),
+    })
     await store.put(chunk('s1', 0, 100, 1_000), DEST)
     expect(await store.put(chunk('s1', 1, 400, 2_000), DEST)).toBe(false)
 
-    expect(store.refused).toBe(1)
-    expect((await listOf(store, 's1')).map((c) => c.seq)).toEqual([0])
+    expect(store.evictedFifo).toBe(1)
+    expect(store.writeFailures).toBe(1)
+    expect(errors).toHaveLength(1)
   })
 
-  it('trims a backlog left by a page load whose quota was larger', async () => {
+  it('never trims a backlog an earlier page load left', async () => {
     const backend = new MemoryBackend()
-    const generous = await ChunkStore.open('db', MB, { backend })
-    for (let i = 0; i < 3; i++) await generous.put(chunk('s1', i, 100, 1_000 + i), DEST)
+    const first = await ChunkStore.open('db', { backend })
+    for (let i = 0; i < 3; i++) await first.put(chunk('s1', i, 100, 1_000 + i), DEST)
 
-    const tightened = await ChunkStore.open('db', 150, { backend })
-    expect(tightened.bytes).toBeLessThanOrEqual(150)
-    expect(tightened.evictedFifo).toBeGreaterThanOrEqual(2)
-    expect((await listOf(tightened, 's1')).map((c) => c.seq)).toEqual([2])
+    const next = await ChunkStore.open('db', { backend })
+    expect(next.evictedFifo).toBe(0)
+    expect((await listOf(next, 's1')).map((c) => c.seq)).toEqual([0, 1, 2])
   })
 })
 
 describe('ChunkStore, degradation', () => {
   it('reports that a memory-backed store is not durable', async () => {
-    const store = await ChunkStore.open('db', MB, { backend: new MemoryBackend() })
+    const store = await ChunkStore.open('db', { backend: new MemoryBackend() })
     expect(store.durable).toBe(false)
   })
 
   it('falls back to memory when there is no IndexedDB at all', async () => {
     const errors: unknown[] = []
-    const store = await ChunkStore.open('db', MB, {
+    const store = await ChunkStore.open('db', {
       factory: null,
       onInternalError: (e) => errors.push(e),
     })
@@ -282,7 +305,7 @@ describe('ChunkStore, degradation', () => {
       },
     } as unknown as IDBFactory
 
-    const store = await ChunkStore.open('db', MB, {
+    const store = await ChunkStore.open('db', {
       factory: hostile,
       onInternalError: (e) => errors.push(e),
     })
@@ -297,7 +320,7 @@ describe('ChunkStore, degradation', () => {
     const backend = patched(new MemoryBackend(), {
       put: () => Promise.reject(new Error('QuotaExceededError')),
     })
-    const store = await ChunkStore.open('db', MB, {
+    const store = await ChunkStore.open('db', {
       backend,
       onInternalError: (e) => errors.push(e),
     })
@@ -313,7 +336,7 @@ describe('ChunkStore, degradation', () => {
     const backend = patched(new MemoryBackend(), {
       loadIndex: () => Promise.reject(new Error('InvalidStateError')),
     })
-    const store = await ChunkStore.open('db', MB, {
+    const store = await ChunkStore.open('db', {
       backend,
       onInternalError: (e) => errors.push(e),
     })
@@ -328,7 +351,7 @@ describe('ChunkStore, degradation', () => {
       },
     })
     const errors: unknown[] = []
-    const store = await ChunkStore.open('db', MB, {
+    const store = await ChunkStore.open('db', {
       backend,
       onInternalError: (e) => errors.push(e),
     })
@@ -338,11 +361,11 @@ describe('ChunkStore, degradation', () => {
 
   it('keeps ingest’s hold per destination across a reload', async () => {
     const backend = new MemoryBackend()
-    const store = await ChunkStore.open('db', 1 << 20, { backend })
+    const store = await ChunkStore.open('db', { backend })
     store.setHold(DEST, 123_456)
     // Known at once, for a session that follows in the same page.
     expect(store.holdUntil(DEST)).toBe(123_456)
-    const reloaded = await ChunkStore.open('db', 1 << 20, { backend })
+    const reloaded = await ChunkStore.open('db', { backend })
     expect(reloaded.holdUntil(DEST)).toBe(123_456)
     expect(reloaded.holdUntil(OTHER)).toBeUndefined()
   })
@@ -376,7 +399,7 @@ const durable = (): ChunkBackend => patched(new MemoryBackend(), { durable: true
 
 describe('ChunkStore, the copy a closing page keeps in localStorage', () => {
   const open = (backend: ChunkBackend, ls: MemoryStorage | null) =>
-    ChunkStore.open('db', MB, { backend, stash: ls as unknown as Storage | null })
+    ChunkStore.open('db', { backend, stash: ls as unknown as Storage | null })
 
   it('is moved into the backend by the next page load, byte for byte, and removed', async () => {
     const ls = new MemoryStorage()
@@ -444,7 +467,7 @@ describe('ChunkStore, the copy a closing page keeps in localStorage', () => {
     ls.setItem('db:unload:x', '{not json')
     ls.setItem('db:unload:y', '{"key":1}')
     const errors: unknown[] = []
-    const store = await ChunkStore.open('db', MB, {
+    const store = await ChunkStore.open('db', {
       backend: durable(),
       stash: ls as unknown as Storage,
       onInternalError: (e) => errors.push(e),

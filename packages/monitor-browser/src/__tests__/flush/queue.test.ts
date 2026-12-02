@@ -336,7 +336,7 @@ describe('FlushQueue.seal', () => {
     e.noteConnClosed(0)
     q.writeFacts({ runs: [run(1n), run(2n)], marks: [], ends: [] })
     const bodies: FlushChunk[] = []
-    for (let c = q.sealFront(4096); c !== null; c = q.sealFront(4096)) bodies.push(c)
+    for (let c = q.sealWithin(4096); c !== null; c = q.sealWithin(4096)) bodies.push(c)
     expect(bodies.length).toBeGreaterThan(1)
     for (const chunk of bodies) {
       const body = await decodeBody(chunk.bytes)
@@ -464,7 +464,7 @@ describe('FlushQueue.seal', () => {
     let most = 0
     for (let i = 3n; i < 70_003n; i++) {
       q.writeFacts(run(i))
-      const [t] = await trk(q.sealFront(1 << 20) as FlushChunk)
+      const [t] = await trk(q.sealWithin(1 << 20) as FlushChunk)
       most = Math.max(most, t!.id)
     }
     expect(most).toBeLessThanOrEqual(1)
@@ -591,6 +591,20 @@ describe('compress', () => {
 })
 
 describe("FlushQueue.sealSegment with the open stream's own front", () => {
+  it('seals nothing and leaves the stream as it was when the body would be over `max`', async () => {
+    const q = queue()
+    q.json(note('a'))
+    const front = { bytes: q.pendingBytes, count: q.frameCount }
+    const segment = await deflateSegment(q.peek().slice())
+    const seq = q.nextSeq
+    const takes = q.takes
+    expect(q.sealSegment(segment, {}, front, false, 100)).toBeNull()
+    expect(q.nextSeq).toBe(seq)
+    expect(q.takes).toBe(takes)
+    expect(q.frameCount).toBe(1)
+    expect(q.sealSegment(segment, {}, front, false, 100_000)).not.toBeNull()
+  })
+
   it('seals the gzipped front as one body and keeps the frames after it for the next', async () => {
     const q = queue()
     q.json(note('a'))
@@ -602,7 +616,7 @@ describe("FlushQueue.sealSegment with the open stream's own front", () => {
     // Written while the front was being compressed.
     q.json(note('b'))
 
-    const packed = q.sealSegment(segment, {}, front)
+    const packed = q.sealSegment(segment, {}, front) as FlushChunk
     expect(q.takes).not.toBe(takes)
     const body = await decodeBody(packed.bytes)
     expect(body.head.em).toEqual([[0, 2]])
@@ -638,7 +652,7 @@ describe('FlushQueue.sealSegment with the rest stored behind the front', () => {
     q.json(note('b'))
     q.json(note('c'))
 
-    const body = q.sealSegment(segment, { final: true }, front, true)
+    const body = q.sealSegment(segment, { final: true }, front, true) as FlushChunk
     expect(q.frameCount).toBe(0)
     expect(q.pendingBytes).toBe(0)
     const decoded = await decodeBody(body.bytes)
@@ -692,27 +706,53 @@ describe('FlushQueue, a seal cut short', () => {
   })
 })
 
-describe('FlushQueue.sealFront', () => {
-  it('seals about the bytes asked for, cut in front of a record, and keeps the rest', async () => {
+describe('FlushQueue.sealWithin', () => {
+  it('seals the most whole records whose body fits, and keeps the rest', async () => {
     const q = queue()
     for (let i = 0; i < 20; i += 1) {
       q.json(note(`n${i}`, 'x'.repeat(100)))
       q.raw(new Uint8Array(50))
     }
     const total = q.frameCount
-    const first = q.sealFront(1_000) as FlushChunk
+    const first = q.sealWithin(1_000) as FlushChunk
     const rest = q.frameCount
     expect(rest).toBeGreaterThan(0)
     expect(rest).toBeLessThan(total)
     const decoded = await decodeBody(first.bytes)
     expect(decoded.frames.length - 1).toBe(total - rest)
     expect(decoded.frames.at(-1)?.raw).toBe(true)
-    expect(first.bytes.byteLength).toBeLessThan(1_000 + 600)
+    expect(first.bytes.byteLength).toBeLessThanOrEqual(1_000)
+    expect(first.bytes.byteLength).toBeGreaterThan(1_000 - 200)
 
-    const last = q.sealFront(1e9, { final: true }) as FlushChunk
+    const last = q.sealWithin(1e9, { final: true }) as FlushChunk
     expect(await batchOf(last)).toMatchObject({ seq: 1, final: true })
     expect(q.frameCount).toBe(0)
-    expect(q.sealFront(1_000)).toBeNull()
+    expect(q.sealWithin(1_000)).toBeNull()
+  })
+
+  it('states final only on the body that takes every frame', async () => {
+    const q = queue()
+    for (let i = 0; i < 20; i += 1) q.json(note(`n${i}`, 'x'.repeat(100)))
+    const bodies: FlushChunk[] = []
+    for (
+      let c = q.sealWithin(1_000, { final: true });
+      c !== null;
+      c = q.sealWithin(1_000, { final: true })
+    ) {
+      bodies.push(c)
+    }
+    expect(bodies.length).toBeGreaterThan(2)
+    const finals = await Promise.all(bodies.map(async (b) => (await batchOf(b)).final))
+    expect(finals).toEqual(bodies.map((_, i) => i === bodies.length - 1))
+  })
+
+  it('seals a first record longer than the bound alone', async () => {
+    const q = queue()
+    q.json(note('big', 'x'.repeat(2_000)))
+    q.json(note('small', 'y'))
+    const first = q.sealWithin(1_000) as FlushChunk
+    expect((await decodeBody(first.bytes)).records.map(nameOf)).toEqual([undefined, 'big'])
+    expect(q.frameCount).toBe(1)
   })
 })
 
@@ -740,6 +780,40 @@ describe('FlushQueue.append and takeFrames', () => {
     w.json(note('big', 'x'.repeat(2048)))
     expect(page.append(w.take(), 1, [-1])).toBe(false)
     expect(page.frameCount).toBe(0)
+  })
+})
+
+describe('FlushQueue at its cap, with a seal to call', () => {
+  it('seals what it holds first and refuses nothing, a ctrl record beside its raw frame', async () => {
+    const bodies: FlushChunk[] = []
+    const q: ReturnType<typeof queue> = queue({
+      maxPendingBytes: 1024,
+      full: () => {
+        const c = q.seal()
+        if (c !== null) bodies.push(c)
+      },
+    })
+    for (let i = 0; i < 40; i++) {
+      q.json(ctrl(4))
+      q.raw(new Uint8Array([9, 9, 9, 9]))
+    }
+    const w = new FrameWriter()
+    w.json(note('big', 'x'.repeat(2048)))
+    expect(q.append(w.take(), 1, [-1])).toBe(true)
+    bodies.push(q.seal() as FlushChunk)
+
+    expect(q.droppedRecords).toBe(0)
+    expect(bodies.length).toBeGreaterThan(2)
+    let ctrls = 0
+    for (const b of bodies) {
+      const { frames } = await decodeBody(b.bytes)
+      for (let i = 1; i < frames.length; i++) {
+        const f = frames[i] as { raw: boolean }
+        if (f.raw) expect((frames[i - 1] as { raw: boolean }).raw).toBe(false)
+      }
+      ctrls += (await decodeBody(b.bytes)).records.filter((r) => r.t === 'ctrl').length
+    }
+    expect(ctrls).toBe(40)
   })
 })
 

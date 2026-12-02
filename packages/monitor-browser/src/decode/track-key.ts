@@ -381,7 +381,7 @@ export class TrackKeys implements TrackKeyResolver {
     return this.refused
   }
 
-  /** Live buckets. Never exceeds the cap; feeds the overrun accounting. */
+  /** Live buckets. Never exceeds the cap. */
   get bucketCount(): number {
     return this.live
   }

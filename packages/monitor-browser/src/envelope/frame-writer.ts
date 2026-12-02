@@ -305,6 +305,39 @@ export function splitFrames(
 }
 
 /**
+ * The longest front of a frame stream of `count` frames that is at most `max`
+ * bytes and ends in front of a JSON frame, as {@link splitFrames} cuts. When
+ * the first record and its raw frames are longer than `max` on their own,
+ * they are the front.
+ */
+export function frontWithin(frames: Uint8Array, count: number, max: number): FrameSpan {
+  if (frames.byteLength <= max) return { bytes: frames, count }
+  const view = new DataView(frames.buffer, frames.byteOffset, frames.byteLength)
+  let cut = -1
+  let cutCount = 0
+  let n = 0
+  let i = 0
+  while (i + PREFIX_BYTES <= frames.byteLength) {
+    const prefix = view.getUint32(i, false)
+    if ((prefix & FRAME_RAW_FLAG) === 0 && n > 0) {
+      if (i > max) {
+        if (cut < 0) {
+          cut = i
+          cutCount = n
+        }
+        break
+      }
+      cut = i
+      cutCount = n
+    }
+    i += PREFIX_BYTES + ((prefix & FRAME_LENGTH_MASK) >>> 0)
+    n += 1
+  }
+  if (cut < 0) return { bytes: frames, count }
+  return { bytes: frames.subarray(0, cut), count: cutCount }
+}
+
+/**
  * A frame stream can never begin with the body magic: `4d 51 54 43` reads as a
  * JSON frame 1,297,175,619 B long, orders of magnitude past anything this
  * package seals. So the check is unambiguous, and it turns the one mistake a

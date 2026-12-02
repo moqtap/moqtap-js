@@ -75,7 +75,7 @@
  *     on *this* attempt, never on the data.
  */
 
-export { BEACON_MAX_BYTES, type SendTailOptions, sendTail } from './beacon.js'
+export { BEACON_MAX_BYTES, INGEST_MAX_BYTES, type SendTailOptions, sendTail } from './beacon.js'
 export { B_BREAK_US, type ClockSample, ClockSync, DRIFT, RES_UNKNOWN_US } from './clock-sync.js'
 export { type Deadline, deadlineSignal, NO_DEADLINE, sleepUntil } from './deadline.js'
 export {

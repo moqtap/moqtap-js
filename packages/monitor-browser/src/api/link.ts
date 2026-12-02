@@ -34,10 +34,10 @@ export const HANDSHAKE = '__moqtap_collector__'
 export const LINK_VERSION = 8
 
 /**
- * How often a probe hands its object timing and droppable records to the
+ * How often a probe hands its object timing and per-object records to the
  * page, in ms. Fixed rather than configured: nothing about a deployment
- * changes the right answer. Records that are never dropped, and stream
- * resets, go at the end of the task that wrote them.
+ * changes the right answer. Every other record, and stream resets, go at the
+ * end of the task that wrote them.
  */
 export const FORWARD_INTERVAL_MS = 250
 
@@ -79,7 +79,11 @@ export interface LinkedMessage {
   readonly level: DetailLevel
   /** Present while the page refuses every raise; see {@link PageMessage}'s `level`. */
   readonly capped?: true
-  /** The outbox room this probe's flight dumps may take; see {@link PageMessage}'s `room`. */
+  /**
+   * Read only by a worker on 0.15.2 or earlier, as the bytes its flight dumps
+   * may take. The page sends the largest safe integer, so such a worker
+   * dumps whole.
+   */
   readonly room: number
   readonly config: RealmConfig
 }
@@ -165,7 +169,6 @@ export type CallMessage =
       readonly at: Mono
       readonly key?: BucketKey
     }
-  | { readonly t: 'overrun'; readonly at: Mono; readonly signal: string }
   /** This worker constructed a `WebTransport`: the page's session begins. */
   | { readonly t: 'open' }
 
@@ -181,13 +184,6 @@ export type PageMessage =
    * refused returns to the page's level.
    */
   | { readonly t: 'level'; readonly level: DetailLevel; readonly capped?: true }
-  /**
-   * Bytes of bodies the page's outbox can take for this probe's flight dumps
-   * without pushing out a body it holds, as of every forward up to `upTo`.
-   * Sent after each forward and whenever the outbox grows; a probe counts
-   * what it forwarded after `upTo` against it.
-   */
-  | { readonly t: 'room'; readonly bytes: number; readonly upTo: number }
   /**
    * Forward now: the page is about to seal. With `last`, the page is ending
    * and waits for the forward that answers it, sent even when empty.

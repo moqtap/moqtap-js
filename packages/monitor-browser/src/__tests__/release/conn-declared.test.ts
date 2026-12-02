@@ -36,14 +36,13 @@ afterEach(() => {
   g.WebTransport = originalWT
 })
 
-async function openPage(realm: 'page' | 'worker', maxConcurrentTransports?: number) {
+async function openPage(realm: 'page' | 'worker') {
   const vt = virtualTime(compressing)
   const { posts, impl } = recordingFetch()
   const c = init(
     {
       apiKey: 'pk_test',
       endpoint: 'https://ingest.test/v1/ingest',
-      ...(maxConcurrentTransports !== undefined ? { limits: { maxConcurrentTransports } } : {}),
     },
     {
       persist: false,
@@ -129,7 +128,7 @@ describe('connections named in a body are declared in it', () => {
     })
 
     it(`splits a body when more than ${MAX_BODY_CONNS} connections open at once, from the ${realm}`, async () => {
-      const p = await openPage(realm, 2 * MAX_BODY_CONNS)
+      const p = await openPage(realm)
       for (let i = 0; i < MAX_BODY_CONNS + 6; i++) p.open(`pending-${i}`)
       await p.vt.advanceTo(p.vt.now + 2 * FORWARD_INTERVAL_MS)
       await p.c.flush()

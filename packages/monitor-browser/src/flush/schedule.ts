@@ -111,6 +111,7 @@ export class FlushSchedule {
       this._promised = undefined
       this._rearmInterval(now)
     } else if (this._restarting) {
+      this._promised = undefined
       this._rearmInterval(now)
     }
     this._restarting = false
@@ -201,6 +202,24 @@ export class FlushSchedule {
       this._rearmInterval()
       this._fire('bytes', true)
     }, 0)
+  }
+
+  /**
+   * Run `seal`, a byte seal of the caller's own: a body it makes restarts the
+   * interval and states the seal one interval on, as a body {@link due} seals
+   * does. Returns what `seal` returns.
+   */
+  restart<T>(seal: () => T | null): T | null {
+    if (!this._started || this._stopped) return seal()
+    this._restarting = true
+    let out: T | null
+    try {
+      out = seal()
+    } finally {
+      this._restarting = false
+    }
+    if (out !== null) this.sealed()
+    return out
   }
 
   /**

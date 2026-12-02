@@ -6,7 +6,46 @@ until 0.11.0, will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.16.0] - 2026-12-02
+
+### Changed
+
+- **Breaking:** `limits.maxConcurrentTransports` and `limits.controlRatePerSec`
+  are removed. Every transport is observed, and a fast control plane no
+  longer ends the instance with `reason: 'overrun'`. Either key is now
+  reported as unknown (`MQ1112`), as is any other unknown key in `limits`.
+- `storage.quotaBytes` now bounds the memory held for uploads waiting to
+  send. Past it, uploads already in IndexedDB wait there and are read back
+  when their turn comes; IndexedDB itself is limited only by the browser's
+  quota.
+- `upload.byteThreshold` is now counted gzipped at every detail level, not
+  only while detail is raised, in entries that carry `escalation`. A fast
+  control plane makes about a tenth as many uploads. One upload still holds
+  at most 64 times the threshold uncompressed.
+
+### Fixed
+
+- Object headers, flight dumps and annotations were dropped when uploads fell
+  behind, and flight dumps were cut to the outbox's room. They are now always
+  kept.
+- Records were refused when a burst filled the page's or a worker's buffer
+  before the next seal. The buffer is now sealed, or forwarded, at once.
+- Stored uploads were evicted once `storage.quotaBytes` (8 MB by default)
+  were waiting, and uploads waiting in memory past that were dropped. Only the browser's own quota now evicts a
+  stored upload, oldest first.
+- A linked worker's control messages past the early buffer (64 KB a
+  connection, 256 KB in all), arriving before its page
+  had begun the session, were dropped along with the rest of that
+  connection's control stream. They are now all kept.
+- Datagrams arriving before a connection's draft was known were dropped
+  silently past the 512th. They are now held within the pre-draft buffer and
+  counted past it.
+- Uploads larger than ingest accepts (96 KB) were refused, and their records
+  lost, when the browser had no `CompressionStream` or the records compressed
+  poorly. Uploads are now cut between records to at most 96 KB.
+- While detail was raised, an upload sealed by size did not restart the
+  upload interval, so the interval's upload followed it sooner than
+  `upload.intervalMs`.
 
 ## [0.15.2] - 2026-11-30
 

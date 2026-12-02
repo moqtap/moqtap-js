@@ -11,11 +11,19 @@
 
 import type { DeflateSegment } from './segment.js'
 
-/** A canonical Huffman code: codes of each length, and the symbols in code order. */
+/**
+ * A canonical Huffman code: codes of each length, the symbols in code order,
+ * and a table of `(symbol << 4) | length` by the next {@link FAST} bits, for
+ * every code that short; 0 where a code is longer or there is none.
+ */
 interface Code {
   readonly count: Uint16Array
   readonly symbol: Uint16Array
+  readonly fast: Int32Array
 }
+
+/** Bits a code is looked up by at once. Longer codes are walked bit by bit. */
+const FAST = 9
 
 const bad = (what: string): never => {
   throw new RangeError(`deflate: ${what}`)
@@ -42,9 +50,24 @@ function code(lengths: ArrayLike<number>, from: number, n: number): Code {
     symbol[at] = i
     offs[len] = at + 1
   }
-  return { count, symbol }
+  // Deflate sends a code's bits first bit first, so the table is indexed by
+  // each code reversed, and by every value of the bits after it.
+  const fast = new Int32Array(1 << FAST)
+  let c = 0
+  let index = 0
+  for (let len = 1; len <= FAST; len += 1) {
+    c <<= 1
+    const k = count[len] as number
+    for (let j = 0; j < k; j += 1, c += 1) {
+      let r = 0
+      for (let b = 0; b < len; b += 1) r |= ((c >> b) & 1) << (len - 1 - b)
+      const entry = ((symbol[index + j] as number) << 4) | len
+      for (let i = r; i < 1 << FAST; i += 1 << len) fast[i] = entry
+    }
+    index += k
+  }
+  return { count, symbol, fast }
 }
-
 /** Order the code length code's lengths come in. */
 const ORDER = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
 
@@ -72,24 +95,52 @@ let fixed: [Code, Code] | undefined
  */
 export function openSegment(segment: DeflateSegment): DeflateSegment {
   const data = segment.deflate
-  const end = data.byteLength * 8
-  let pos = 0
+  const size = data.byteLength
+  /** The next byte to load, and the bits loaded and not yet read, first bit lowest. */
+  let next = 0
+  let buf = 0
+  let have = 0
   let out = 0
 
+  /** Bits read so far. */
+  const pos = (): number => next * 8 - have
+  const load = (n: number): void => {
+    while (have < n) {
+      if (next >= size) bad('short')
+      buf |= (data[next] as number) << have
+      next += 1
+      have += 8
+    }
+  }
   const bits = (n: number): number => {
-    if (pos + n > end) bad('short')
-    let v = 0
-    for (let i = 0; i < n; i += 1, pos += 1)
-      v |= (((data[pos >> 3] as number) >> (pos & 7)) & 1) << i
+    if (n === 0) return 0
+    load(n)
+    const v = buf & ((1 << n) - 1)
+    buf >>>= n
+    have -= n
     return v
   }
   const decode = (h: Code): number => {
+    // As many bits as there are, up to a table index: the end of the data
+    // may be nearer than that, and a short code there is still whole.
+    while (have < FAST && next < size) {
+      buf |= (data[next] as number) << have
+      next += 1
+      have += 8
+    }
+    const e = h.fast[buf & ((1 << FAST) - 1)] as number
+    const len = e & 15
+    if (len !== 0 && len <= have) {
+      buf >>>= len
+      have -= len
+      return e >> 4
+    }
     let c = 0
     let first = 0
     let index = 0
-    for (let len = 1; len < 16; len += 1) {
+    for (let n = 1; n < 16; n += 1) {
       c |= bits(1)
-      const count = h.count[len] as number
+      const count = h.count[n] as number
       if (c - count < first) return h.symbol[index + c - first] as number
       index += count
       first = (first + count) << 1
@@ -116,15 +167,20 @@ export function openSegment(segment: DeflateSegment): DeflateSegment {
 
   let head: number
   for (;;) {
-    head = pos
+    head = pos()
     const last = bits(1)
     const type = bits(2)
     if (type === 0) {
-      pos = (pos + 7) & ~7
+      // To the byte boundary: the bits loaded past it are whole bytes.
+      bits(have & 7)
       const len = bits(16)
       if (bits(16) !== (len ^ 0xffff)) bad('stored')
-      if (pos + len * 8 > end) bad('short')
-      pos += len * 8
+      // Skip the stored bytes, the loaded ones first.
+      const at = pos()
+      if (at + len * 8 > size * 8) bad('short')
+      next = (at >> 3) + len
+      buf = 0
+      have = 0
       out += len
     } else if (type === 1) {
       if (fixed === undefined) {
@@ -164,16 +220,17 @@ export function openSegment(segment: DeflateSegment): DeflateSegment {
     } else bad('block type')
     if (last === 1) break
   }
-  if ((pos + 7) >> 3 !== data.byteLength) bad('trailing data')
+  const end = pos()
+  if ((end + 7) >> 3 !== size) bad('trailing data')
   if (out !== segment.size) bad('size')
 
   // The final bit cleared, the padding after the last block zeroed, then an
   // empty stored block: three zero bits, the padding, LEN 0 and NLEN 0xffff.
-  const at = (pos + 3 + 7) >> 3
+  const at = (end + 3 + 7) >> 3
   const deflate = new Uint8Array(at + 4)
   deflate.set(data)
   deflate[head >> 3] = (deflate[head >> 3] as number) & ~(1 << (head & 7))
-  deflate[pos >> 3] = (deflate[pos >> 3] as number) & ((1 << (pos & 7)) - 1)
+  deflate[end >> 3] = (deflate[end >> 3] as number) & ((1 << (end & 7)) - 1)
   deflate.set([0, 0, 0xff, 0xff], at)
   return { deflate, crc: segment.crc, size: segment.size, open: true }
 }

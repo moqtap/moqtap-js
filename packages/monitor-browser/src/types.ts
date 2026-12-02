@@ -945,7 +945,7 @@ export interface StreamHeaderSample {
  *
  * `groupOpenMs` is the only *data-plane* timing a consumer cannot reconstruct:
  * it is built from per-object arrival times, which reach ingest only inside
- * `hdr`, and `hdr` is elevated-only and droppable, so a baseline session ships
+ * `hdr`, and `hdr` is elevated-only, so a baseline session ships
  * no evidence for it. Widening this union means widening `BOUNDARIES` with it.
  *
  * A per-subgroup count is absent because nothing carries the identity it needs
@@ -1140,9 +1140,9 @@ export interface ContextUpdate {
 export interface MetricsConfig {
   readonly intervalMs: number
   /**
-   * Distinct tracks followed before the overrun policy fires. **Detect,
-   * never silently truncate**: reaching this counts and alarms
-   * rather than quietly dropping the next track.
+   * Distinct tracks followed per connection. **Detect, never silently
+   * truncate**: reaching this counts and alarms rather than quietly dropping
+   * the next track.
    */
   readonly maxTracks: number
 }
@@ -1198,7 +1198,7 @@ export interface UploadConfig {
 /** How an upload times objects: per object, or per run of objects. */
 export type Timing = 'object' | 'group'
 
-/** The IndexedDB backlog, sized by what is waiting to upload. */
+/** Memory held for bodies waiting to upload; past it, stored bodies are released and read back to send. */
 export interface StorageConfig {
   readonly quotaBytes: number
 }
@@ -1250,8 +1250,8 @@ export interface AppClockReading {
 /**
  * **Safety valves a healthy integration never touches.**
  *
- * Deliberately narrow. A bag of unrelated numbers — transport caps beside
- * decoder caps beside buffer sizes beside flush cadence beside upload retry
+ * Deliberately narrow. A bag of unrelated numbers — decoder caps beside
+ * buffer sizes beside flush cadence beside upload retry
  * policy beside a teardown deadline — leaves a reader unable to tell which knob
  * belongs to which decision, so anything a customer might deliberately set
  * lives in {@link MetricsConfig}, {@link UploadConfig} or
@@ -1259,13 +1259,9 @@ export interface AppClockReading {
  *
  * The no-silent-constants rule still governs every one of them: a named key, a
  * recorded default, and a one-line provenance string. That rule is why the
- * hard-coded numbers live here rather than in the code that uses them — the
- * 8-transport cap, the 5,000/s — and why the dormant ring, which nothing sizes
- * at all, has a key.
+ * dormant ring, which nothing else sizes, has a key.
  */
 export interface Limits {
-  readonly maxConcurrentTransports: number
-  readonly controlRatePerSec: number
   readonly dormantRingBytes: number
   /** Header bytes buffered before a stream is declared desynchronised, never more. */
   readonly maxHeaderSlackBytes: number
@@ -1683,7 +1679,7 @@ export interface CtrlRecord extends RecordBase {
  *
  * Decoded fields rather than the header's wire bytes: on a subgroup stream an
  * object's bytes hold a delta from the object before it and its Payload
- * Length, so they read only in an unbroken run (and `hdr` is droppable), and
+ * Length, so they read only in an unbroken run, and
  * they would put the payload size into a `headers` record. `ts` is the
  * object's arrival.
  *
@@ -1826,20 +1822,17 @@ export interface EndCounters {
   readonly parseFailures: number
   /** Record types that were sampled rather than kept whole. */
   readonly sampledTypes: readonly string[]
-  readonly overrunAt?: Mono
-  readonly overrunSignal?: string
 }
 
 /**
  * This instance is done. It ends this instance only: the browsing session may
  * have other instances, after a reload or in a duplicated tab.
  *
- * `unload` is the page closing, `app` is `end()`, and `overrun` is the
- * collector stopping itself because the control plane outran it.
+ * `unload` is the page closing and `app` is `end()`.
  */
 export interface EndRecord extends RecordBase {
   readonly t: 'end'
-  readonly reason: 'unload' | 'app' | 'overrun'
+  readonly reason: 'unload' | 'app'
   /** The `seq` of this instance's last body, the one this record rides in. */
   readonly finalSeq: number
   readonly counters: EndCounters

@@ -80,7 +80,6 @@ type PageWindow = {
   ChunkStore: {
     open(
       name: string,
-      quota: number,
       o?: { onInternalError?: (e: unknown) => void },
     ): Promise<{
       durable: boolean
@@ -121,7 +120,7 @@ describe.each(ENGINES)('%s: the hold in IndexedDB', (_name, engine) => {
     await ready(page)
     const errors = await page.evaluate(async () => {
       const errors: string[] = []
-      const store = await (window as unknown as PageWindow).ChunkStore.open('db', 1 << 20, {
+      const store = await (window as unknown as PageWindow).ChunkStore.open('db', {
         onInternalError: (e) => errors.push(String(e)),
       })
       store.setHold({ endpoint: 'https://ingest.test/v1/ingest', keyHash: 'k1' }, 123_456)
@@ -154,7 +153,7 @@ describe.each(ENGINES)('%s: the hold in IndexedDB', (_name, engine) => {
       const errors: string[] = []
       const dest = { endpoint: 'https://ingest.test/v1/ingest', keyHash: 'k1' }
       const other = { endpoint: 'https://ingest.test/v1/ingest', keyHash: 'k2' }
-      const store = await (window as unknown as PageWindow).ChunkStore.open('db', 1 << 20, {
+      const store = await (window as unknown as PageWindow).ChunkStore.open('db', {
         onInternalError: (e) => errors.push(String(e)),
       })
       const kept = store.holdUntil(dest)
@@ -197,7 +196,7 @@ describe.each(ENGINES)('%s: the hold in IndexedDB', (_name, engine) => {
       const errors: string[] = []
       const dest = { endpoint: 'https://ingest.test/v1/ingest', keyHash: 'k1' }
       const open = () =>
-        (window as unknown as PageWindow).ChunkStore.open('db', 1 << 20, {
+        (window as unknown as PageWindow).ChunkStore.open('db', {
           onInternalError: (e) => errors.push(String(e)),
         })
       const first = await open()

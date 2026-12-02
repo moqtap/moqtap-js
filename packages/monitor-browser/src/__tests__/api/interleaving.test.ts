@@ -306,7 +306,7 @@ async function run(seed: number, steps: number): Promise<RunResult> {
   doc.document = { visibilityState: 'visible' }
   const page = init(config, {
     ...ports,
-    store: await ChunkStore.open('db', 1024 * 1024, { backend: pageBackend }),
+    store: await ChunkStore.open('db', { backend: pageBackend }),
   })
   await turns()
 
@@ -571,7 +571,7 @@ async function run(seed: number, steps: number): Promise<RunResult> {
     beaconRefused = false
     gone = false
     doc.document = { visibilityState: 'visible' }
-    const store = await ChunkStore.open('db', 1024 * 1024, { backend })
+    const store = await ChunkStore.open('db', { backend })
     const next = init(config, { ...ports, store })
     // It sends what was left once its own session begins.
     attempt('https://relay.test/next')

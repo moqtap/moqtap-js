@@ -23,6 +23,8 @@
  * {@link EARLY_CONTROL_REALM_BYTES} per realm. A refused chunk is counted as
  * dropped and ends the connection's buffer, so what is replayed is always a
  * prefix of the control plane, and every half it cut is skipped thereafter.
+ * A linked worker lifts the bounds: its page will take the buffer or have it
+ * released, so it holds only what arrives before the page answers.
  */
 
 import type { Direction, Mono, StreamChunk } from '../types.js'
@@ -95,6 +97,12 @@ export class EarlyBuffer {
   private readonly _conns = new Map<string, Held>()
   private _bytes = 0
   private _released = false
+  private _bounded = true
+
+  /** Hold every control chunk from now on: a session is sure to take or release them. */
+  unbound(): void {
+    this._bounded = false
+  }
 
   /** Control bytes held across every connection. */
   get controlBytes(): number {
@@ -115,8 +123,9 @@ export class EarlyBuffer {
     }
     if (
       !h.full &&
-      h.controlBytes + n <= EARLY_CONTROL_CONNECTION_BYTES &&
-      this._bytes + n <= EARLY_CONTROL_REALM_BYTES
+      (!this._bounded ||
+        (h.controlBytes + n <= EARLY_CONTROL_CONNECTION_BYTES &&
+          this._bytes + n <= EARLY_CONTROL_REALM_BYTES))
     ) {
       // `StreamChunk.data` is a borrowed view onto the page's own buffer.
       h.control.push({ ...c, data: c.data.slice() })

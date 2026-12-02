@@ -10,7 +10,7 @@ import { ChunkStore, heldInstances, holdInstanceLock, platformLocks } from '../f
 export const persistence: PersistenceFeature = {
   feature: 'persistence',
   persistence: {
-    open: (name, quotaBytes, opts) => ChunkStore.open(name, quotaBytes, opts),
+    open: (name, opts) => ChunkStore.open(name, opts),
     platformLocks,
     hold: holdInstanceLock,
     held: heldInstances,

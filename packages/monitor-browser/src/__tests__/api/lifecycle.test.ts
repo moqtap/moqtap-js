@@ -1,6 +1,6 @@
 /**
  * `init()`, `flush()`, `end()`, `discard()`, worker links, escalation,
- * metering and the overrun, at the public surface.
+ * and metering, at the public surface.
  *
  * The page is the only part of the collector that numbers, seals, stores or
  * uploads, so most assertions here read what actually left the page — every
@@ -145,7 +145,7 @@ const of = <T extends EnvelopeRecord['t']>(all: readonly EnvelopeRecord[], t: T)
   all.filter((r) => r.t === t) as Extract<EnvelopeRecord, { t: T }>[]
 
 async function store(): Promise<ChunkStore> {
-  return ChunkStore.open('test', 1024 * 1024, { backend: new MemoryBackend() })
+  return ChunkStore.open('test', { backend: new MemoryBackend() })
 }
 
 const base = (over: Partial<CollectorConfig> = {}): CollectorConfig => ({
@@ -958,13 +958,15 @@ describe('worker links', () => {
   })
 })
 
-describe('a linked worker whose control plane outran it', () => {
-  it('ends the page’s instance, with the worker’s own where and why', async () => {
+describe('a linked worker on 0.15.2 or earlier', () => {
+  it('is linked with no control-rate stop and whole flight dumps, and its overrun is ignored', async () => {
     const { posts, impl } = recordingFetch()
     let listener: ((e: { data?: unknown }) => void) | undefined
     let port: MessagePort | undefined
+    let linked: { room?: number; config?: { limits?: Record<string, number> } } | undefined
     const target = {
-      postMessage: (_m: unknown, transfer?: Transferable[]) => {
+      postMessage: (m: unknown, transfer?: Transferable[]) => {
+        linked = m as typeof linked
         port = transfer?.[0] as MessagePort | undefined
       },
       addEventListener: (_t: 'message', f: (e: { data?: unknown }) => void) => {
@@ -975,6 +977,8 @@ describe('a linked worker whose control plane outran it', () => {
     c.linkWorker(target)
     await settle(5)
     listener?.({ data: { __moqtap_collector__: 8, t: 'hello', timeOrigin: 0 } })
+    expect(linked?.config?.limits?.controlRatePerSec).toBe(Number.MAX_SAFE_INTEGER)
+    expect(linked?.room).toBe(Number.MAX_SAFE_INTEGER)
     port?.postMessage({ __moqtap_collector__: 8, t: 'open' })
     port?.postMessage({
       __moqtap_collector__: 8,
@@ -982,16 +986,14 @@ describe('a linked worker whose control plane outran it', () => {
       at: 1_234,
       signal: 'control-plane rate exceeded 1/s',
     })
-    await until(async () => of(await allRecords(posts), 'end').length > 0)
-
-    const end = of(await allRecords(posts), 'end')[0] as EndRecord
-    expect(end.reason).toBe('overrun')
-    expect(end.counters).toMatchObject({
-      overrunAt: 1_234,
-      overrunSignal: 'control-plane rate exceeded 1/s',
-    })
+    await settle(10)
+    expect(of(await allRecords(posts), 'end')).toEqual([])
     port?.close()
     await c.end()
+
+    const end = of(await allRecords(posts), 'end')[0] as EndRecord
+    expect(end.reason).toBe('app')
+    expect(end.counters).not.toHaveProperty('overrunAt')
   })
 })
 
@@ -1593,13 +1595,17 @@ describe('a pre-15 session over WebTransport', () => {
   })
 })
 
-describe('the overrun policy', () => {
-  it('stops collecting, ends the instance saying where, and still sends what it sealed', async () => {
+describe('a control plane at any rate', () => {
+  it('records every frame, and reports the removed rate limit as an unknown key', async () => {
     const { posts, impl } = recordingFetch()
-    // One control frame per second is the whole budget, so the second frame in
-    // the same second is the "fuzzing peer / relay flapping thousands of
-    // streams" case, compressed into a test.
-    const c = init(base({ limits: { controlRatePerSec: 1 } }), { ...quiet, fetchImpl: impl })
+    const errors: unknown[] = []
+    const c = init(
+      base({
+        limits: { controlRatePerSec: 1 } as never,
+        onInternalError: (e: unknown) => errors.push(e),
+      }),
+      { fetchImpl: impl },
+    )
     await settle()
     const wt = await openTransport()
     const queue = wt.incomingBidirectionalStreams.getReader()
@@ -1609,19 +1615,12 @@ describe('the overrun policy', () => {
       queue,
     )
     await settle()
-
-    const all = await allRecords(posts)
-    const end = of(all, 'end')[0] as EndRecord
-    expect(end.reason).toBe('overrun')
-    expect(end.counters.overrunSignal).toMatch(/control-plane rate exceeded 1\/s/)
-    expect((await batchesOf(posts)).at(-1)?.final).toBe(true)
-
-    // Nothing further is collected.
-    const before = of(all, 'ctrl').length
-    await deliverControl(wt, [subscribeBytes(5n, 'ignored')], queue)
-    await settle()
-    expect(of(await allRecords(posts), 'ctrl').length).toBe(before)
     await c.end()
+
+    expect(errors.map(String)).toContain('Error: MQ1112: limits.controlRatePerSec')
+    const all = await allRecords(posts)
+    expect(of(all, 'ctrl')).toHaveLength(3)
+    expect((of(all, 'end')[0] as EndRecord).reason).toBe('app')
   })
 })
 
@@ -2402,45 +2401,6 @@ describe('end() with a worker that never answers', () => {
     const all = await allRecords(posts)
     expect(of(all, 'end')).toHaveLength(1)
     expect(of(all, 'note').map((n) => n.name)).toContain('before-the-end')
-    port()?.close()
-  })
-
-  it('restores the global after an overrun ended the instance during end()', async () => {
-    const { posts, impl } = recordingFetch()
-    const { c, port } = await page(impl)
-    expect(g.WebTransport).not.toBe(MockWebTransport)
-    const ending = c.end()
-    await settle(5)
-    port()?.postMessage({
-      __moqtap_collector__: 8,
-      t: 'overrun',
-      at: 1_234,
-      signal: 'control-plane rate exceeded 1/s',
-    })
-    await ending
-
-    expect(g.WebTransport).toBe(MockWebTransport)
-    expect(of(await allRecords(posts), 'end')).toEqual([
-      expect.objectContaining({ reason: 'overrun' }),
-    ])
-    port()?.close()
-  })
-
-  it('restores the global when end() follows an overrun', async () => {
-    const { posts, impl } = recordingFetch()
-    const { c, port } = await page(impl)
-    port()?.postMessage({
-      __moqtap_collector__: 8,
-      t: 'overrun',
-      at: 1_234,
-      signal: 'control-plane rate exceeded 1/s',
-    })
-    await until(async () => of(await allRecords(posts), 'end').length > 0)
-    expect(g.WebTransport).not.toBe(MockWebTransport)
-    await c.end()
-
-    expect(g.WebTransport).toBe(MockWebTransport)
-    expect(of(await allRecords(posts), 'end')).toHaveLength(1)
     port()?.close()
   })
 })

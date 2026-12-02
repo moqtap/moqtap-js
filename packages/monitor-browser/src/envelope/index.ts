@@ -41,7 +41,13 @@ export {
   readPreamble,
   writePreamble,
 } from './body.js'
-export { type FrameSpan, FrameWriter, readFrames, splitFrames } from './frame-writer.js'
+export {
+  type FrameSpan,
+  FrameWriter,
+  frontWithin,
+  readFrames,
+  splitFrames,
+} from './frame-writer.js'
 export { gzip, gzipSupported } from './gzip.js'
 export { idempotencyKey } from './idempotency.js'
 export {

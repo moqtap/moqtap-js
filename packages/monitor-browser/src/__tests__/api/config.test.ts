@@ -81,14 +81,26 @@ describe('no threshold is a constant', () => {
   })
 
   it('carries the numbers the spec hard-codes rather than hiding them in code', () => {
-    // The 8-transport cap, the 32 KB / 60 s seal, the +45 s early flush,
-    // the 64 KB beacon cap, the 5,000/s control rate.
-    expect(DEFAULT_LIMITS.maxConcurrentTransports).toBe(8)
+    // The 32 KB / 60 s seal, the +45 s early flush, the 64 KB beacon cap.
     expect(DEFAULT_UPLOAD.byteThreshold).toBe(32 * 1024)
     expect(DEFAULT_UPLOAD.intervalMs).toBe(60_000)
     expect([...DEFAULT_UPLOAD.earlyFlushesMs]).toEqual([45_000])
     expect(DEFAULT_UPLOAD.beaconMaxBytes).toBe(64 * 1024)
-    expect(DEFAULT_LIMITS.controlRatePerSec).toBe(5_000)
+  })
+
+  it('caps neither transports nor the control rate, and reports either old key as unknown', () => {
+    expect(DEFAULT_LIMITS).not.toHaveProperty('maxConcurrentTransports')
+    expect(DEFAULT_LIMITS).not.toHaveProperty('controlRatePerSec')
+    const { problems, onProblem } = collect()
+    const c = resolveConfig(
+      { ...MINIMAL, limits: { maxConcurrentTransports: 8, controlRatePerSec: 5_000 } } as never,
+      { onProblem },
+    )
+    expect(problems).toEqual([
+      { key: 'limits.maxConcurrentTransports', code: MQ1112 },
+      { key: 'limits.controlRatePerSec', code: MQ1112 },
+    ])
+    expect(c.limits).toEqual(DEFAULT_LIMITS)
   })
 
   it('sizes the dormant ring, which the spec never does', () => {

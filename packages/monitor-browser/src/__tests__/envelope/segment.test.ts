@@ -188,6 +188,42 @@ describe('segments opened and joined end to end', () => {
       expect(() => openSegment(bad)).toThrow(RangeError)
   })
 
+  it('refuses every truncation of a whole stream', () => {
+    for (const [level, strategy] of [
+      [0, undefined],
+      [6, constants.Z_FIXED],
+      [9, undefined],
+    ] as const) {
+      const good = zlib(records(300, level), level, strategy)
+      for (let n = 0; n < good.deflate.byteLength; n += 1) {
+        const short = { ...good, deflate: good.deflate.subarray(0, n) }
+        expect(() => openSegment(short)).toThrow(RangeError)
+      }
+    }
+  })
+
+  it('opens streams whose codes run up to 15 bits, at every level', () => {
+    // Byte frequencies falling off geometrically make a code as long as deflate allows.
+    const skewed = new Uint8Array(200_000)
+    let a = 7
+    for (let i = 0; i < skewed.length; i += 1) {
+      a = (Math.imul(a, 1664525) + 1013904223) >>> 0
+      skewed[i] = Math.min(255, Math.clz32(a | 1) * 9 + (a & 7))
+    }
+    for (const input of [skewed, bytes(30_000, 9), records(2_000, 3)]) {
+      for (let level = 0; level <= 9; level += 1) {
+        for (const strategy of [undefined, constants.Z_HUFFMAN_ONLY, constants.Z_RLE]) {
+          const opened = openSegment(zlib(input, level, strategy))
+          const prefix = bytes(16, level)
+          expectOneMember(
+            joinSegment(prefix, opened, bytes(5, 1)),
+            concat(concat(prefix, input), bytes(5, 1)),
+          )
+        }
+      }
+    }
+  })
+
   it('refuses a closed segment anywhere but last', async () => {
     const closed = await deflateSegment(bytes(10, 1))
     expect(() => joinSegments([closed])).toThrow(RangeError)

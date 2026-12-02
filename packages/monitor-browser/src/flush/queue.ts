@@ -9,12 +9,12 @@ import {
   BODY_PREAMBLE_BYTES,
   type DeflateSegment,
   FrameWriter,
+  frontWithin,
   gzip,
   gzipSupported,
   idempotencyKey,
   joinSegment,
   readPreamble,
-  splitFrames,
   writePreamble,
 } from '../envelope/index.js'
 import type { Taken } from '../rollup/runs.js'
@@ -74,8 +74,8 @@ export interface FlushQueueOptions extends Omit<FrameBufferOptions, 'rseq' | 'on
   /** Records dropped on the device before encoding, cumulative. */
   readonly droppedRecords?: () => number
   /**
-   * Called before a record that would take the open body past
-   * `MAX_BODY_CONNS` connections, to seal what is buffered first.
+   * Seals what is buffered. Called before a record that would take the open
+   * body past `MAX_BODY_CONNS` connections, and before a write past the cap.
    */
   readonly full?: () => void
   /** The integrator's offset to UTC as of now, read at each seal. */
@@ -253,7 +253,13 @@ export class FlushQueue extends FrameBuffer {
    * them stay open for the next seal, or with `rest` follow them in the body
    * uncompressed, which takes an {@link DeflateSegment.open | open} segment.
    */
-  sealSegment(segment: DeflateSegment, o: SealOptions, front: PackedFront, rest = false): Chunk {
+  sealSegment(
+    segment: DeflateSegment,
+    o: SealOptions,
+    front: PackedFront,
+    rest = false,
+    max = Number.POSITIVE_INFINITY,
+  ): Chunk | null {
     if (!(front.bytes <= this.pendingBytes && front.count <= this.frameCount)) {
       throw new RangeError('front')
     }
@@ -263,6 +269,7 @@ export class FlushQueue extends FrameBuffer {
       segment,
       rest ? this.peek().subarray(front.bytes) : undefined,
     )
+    if (BODY_PREAMBLE_BYTES + head.preamble.byteLength + member.byteLength > max) return null
     const chunk = this._chunk(head, true, member)
     if (rest) this.drop(this.pendingBytes, this.frameCount)
     else this.drop(front.bytes, front.count)
@@ -271,20 +278,37 @@ export class FlushQueue extends FrameBuffer {
   }
 
   /**
-   * Seal the stream's first frames, up to about `most` bytes, cut in front of
-   * a JSON frame, like {@link seal}; the rest stay open. `null` when there is
-   * nothing to seal.
+   * Seal the longest front of the stream whose body is at most `max` bytes
+   * uncompressed, cut in front of a JSON frame; the rest stay open.
+   * {@link compress} only ever makes a body smaller, so the body sent is no
+   * larger. A first record longer than that on its own is sealed alone.
+   * `final` applies only to a body that takes every frame. `null` when there
+   * is nothing to seal.
    */
-  sealFront(most: number, o: SealOptions = {}): Chunk | null {
-    if (this.pendingBytes <= most) return this.seal(o)
-    const span = splitFrames(this.peek(), this.frameCount, most, 1)[0]
-    if (span === undefined || span.count === this.frameCount) return this.seal(o)
-    const n = span.bytes.byteLength
-    const head = this._head(o, this.recordsIn(n, span.count))
-    const chunk = this._chunk(head, false, head.frames, span.bytes)
-    this.drop(n, span.count)
-    this._taken(head, this.frameCount === 0)
-    return chunk
+  sealWithin(max: number, o: SealOptions = {}): Chunk | null {
+    if (this.frameCount === 0) return null
+    const frames = this.peek()
+    let room = max - BODY_PREAMBLE_BYTES
+    for (;;) {
+      const span = frontWithin(frames, this.frameCount, room)
+      const n = span.bytes.byteLength
+      const all = span.count === this.frameCount
+      const head = this._head(
+        { ...o, final: o.final === true && all },
+        this.recordsIn(n, span.count),
+      )
+      const over = BODY_PREAMBLE_BYTES + head.preamble.byteLength + head.frames.byteLength + n - max
+      // The front shrinks by what the preamble and batch record take; a front
+      // longer than its room is a first record that cannot be cut.
+      if (over > 0 && n <= room) {
+        room = n - over
+        continue
+      }
+      const chunk = this._chunk(head, false, head.frames, span.bytes)
+      this.drop(n, span.count)
+      this._taken(head, this.frameCount === 0)
+      return chunk
+    }
   }
 
   /** The frames of `head`'s body are taken: its number and interval are used up. */

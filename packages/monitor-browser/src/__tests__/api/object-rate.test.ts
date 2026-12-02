@@ -30,11 +30,9 @@ function rig(): { realm: RealmObserver; flow(from: Mono, to: Mono, everyMs: numb
       onTrigger() {},
       onConnReady() {},
       onConnClosed() {},
-      onOverrun() {},
       onPressure() {},
       onBytes() {},
       flush() {},
-      dumpRoom: () => Number.POSITIVE_INFINITY,
       onError: (err) => {
         throw err
       },

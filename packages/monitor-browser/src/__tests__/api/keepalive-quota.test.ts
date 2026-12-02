@@ -75,7 +75,7 @@ describe('the keepalive quota fake', () => {
 
 describe('uploads from a hidden page', () => {
   it('deliver every body in order, past the keepalive quota', async () => {
-    const s = await ChunkStore.open('test', 1024 * 1024, { backend: new MemoryBackend() })
+    const s = await ChunkStore.open('test', { backend: new MemoryBackend() })
     const dest = { endpoint: ENDPOINT, keyHash: sha256Hex('pk_test') }
     for (let seq = 0; seq < 8; seq += 1) await s.put(stored(seq), dest)
     const f = keepaliveQuotaFetch()

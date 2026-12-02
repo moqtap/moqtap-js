@@ -34,7 +34,6 @@ import { afterPreamble, clockProbe } from '../support/uploads.js'
 import { MockWebTransport } from '../transport/mocks.js'
 
 const g = globalThis as unknown as Record<string, unknown>
-const MB = 1024 * 1024
 let originalWT: unknown
 
 /** One body as ingest received it. */
@@ -254,7 +253,7 @@ describe('a worker’s records uploaded through the page, then an unload', () =>
     const life = lifecycle()
     try {
       const page = init(base({ upload: { intervalMs: 80, earlyFlushesMs: [] } }), {
-        store: await ChunkStore.open('db', MB, { backend }),
+        store: await ChunkStore.open('db', { backend }),
         locks: null,
         fetchImpl: net.fetchImpl,
         beacon: net.beacon,
@@ -279,7 +278,7 @@ describe('a worker’s records uploaded through the page, then an unload', () =>
       // The next page load on the origin sends what the unload could not.
       down = false
       const next = init(base(), {
-        store: await ChunkStore.open('db', MB, { backend }),
+        store: await ChunkStore.open('db', { backend }),
         persist: false,
         noLifecycleListeners: true,
         locks: null,
@@ -376,7 +375,7 @@ describe('two pages of the same session numbering at the same moment', () => {
     const net = ingest()
     const open = async () =>
       init(base(), {
-        store: await ChunkStore.open('db', MB, { backend }),
+        store: await ChunkStore.open('db', { backend }),
         noLifecycleListeners: true,
         locks: null,
         fetchImpl: net.fetchImpl,
@@ -476,7 +475,7 @@ describe('the page unloading while a seal is still being stored', () => {
     const life = lifecycle()
     try {
       const page = init(base(), {
-        store: await ChunkStore.open('db', MB, { backend: slow }),
+        store: await ChunkStore.open('db', { backend: slow }),
         locks: null,
         fetchImpl: net.fetchImpl,
         beacon: net.beacon,

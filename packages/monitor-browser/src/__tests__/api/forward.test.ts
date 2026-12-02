@@ -163,6 +163,19 @@ afterEach(() => {
 })
 
 describe('a probe’s frames', () => {
+  it('forwards what it holds when a burst reaches its cap within one task, dropping nothing', async () => {
+    const h = await harness()
+    // 40,000 headers in one chunk: past the probe's 4 MiB before the task ends.
+    await h.send(0, 40_000)
+    h.forward()
+    const all = h.forwards.flatMap((f) => records(f.parts ?? []))
+    expect(hdrGroups(all)).toHaveLength(40_000)
+    expect(h.forwards.filter((f) => (f.parts?.length ?? 0) > 0).length).toBeGreaterThan(1)
+    expect(Math.max(...h.forwards.map((f) => f.dropped))).toBe(0)
+    expect(h.errors).toEqual([])
+    h.stop()
+  }, 60_000)
+
   it('forwards frames as they are, in parts the page takes at baseline, every one in order', async () => {
     const h = await harness()
     for (let group = 0; group < 8; group += 1) await h.send(group, 100)

@@ -91,9 +91,10 @@ init({
 
 By default a session uploads when it is ready, 45 s later, then every 60 s or
 once 32 KB is waiting, whichever comes first. While a connection is open, each
-of those uploads is sent even with nothing new recorded. While detail is raised,
-the 32 KB is counted compressed, and an upload holds at most 64 times that
-uncompressed. `upload.earlyFlushesMs`, `upload.intervalMs` and
+of those uploads is sent even with nothing new recorded. The 32 KB is counted
+compressed where `CompressionStream` exists and the entry carries
+`escalation`, and an upload holds at most 64 times that uncompressed. No
+upload is larger than 96 KB. `upload.earlyFlushesMs`, `upload.intervalMs` and
 `upload.byteThreshold` set those. Each object's start, end and size are sent;
 `upload.timing: 'group'` sends one time and one byte count per run of objects
 instead, and Insight may ask for that too.
@@ -137,9 +138,6 @@ how many one page load uses.
 | `headers`       | Also one `hdr` record per object: connection, track, stream, group, subgroup, object, status, publisher priority, arrival time |
 | `headers+sizes` | Also each object's payload size                                                                                                |
 | `headers+data`  | The same as `headers+sizes`: payloads never leave the device                                                                   |
-
-If uploads fall behind, `hdr` records are dropped first, and the session's
-`end` record says so.
 
 Insight can change three things while a session runs, within these bounds:
 
@@ -258,10 +256,10 @@ nothing else. Pick the entry that matches your player:
 
 | Import                                 | Drafts | Features  | Gzipped      |
 | -------------------------------------- | ------ | --------- | ------------ |
-| `@moqtap/monitor-browser`              | all    | all       | 91.7 KB      |
-| `@moqtap/monitor-browser/draftNN`      | one    | all       | 68.7–72.8 KB |
-| `@moqtap/monitor-browser/draftNN/thin` | one    | none      | 55.2–59.3 KB |
-| `compose({ features: [workers] })`     | none   | `workers` | 30.1 KB      |
+| `@moqtap/monitor-browser`              | all    | all       | 91.5 KB      |
+| `@moqtap/monitor-browser/draftNN`      | one    | all       | 68.4–72.6 KB |
+| `@moqtap/monitor-browser/draftNN/thin` | one    | none      | 54.8–59.0 KB |
+| `compose({ features: [workers] })`     | none   | `workers` | 30.0 KB      |
 
 ```typescript
 import { init } from '@moqtap/monitor-browser/draft14'
@@ -395,9 +393,9 @@ storage and session:
 
 | Import                                        | Drafts | Flight recorder | Gzipped      |
 | --------------------------------------------- | ------ | --------------- | ------------ |
-| `@moqtap/monitor-browser/worker`              | all    | yes             | 63.9 KB      |
-| `@moqtap/monitor-browser/draftNN/worker`      | one    | yes             | 41.0–45.1 KB |
-| `@moqtap/monitor-browser/draftNN/thin/worker` | one    | no              | 36.1–40.1 KB |
+| `@moqtap/monitor-browser/worker`              | all    | yes             | 63.4 KB      |
+| `@moqtap/monitor-browser/draftNN/worker`      | one    | yes             | 40.5–44.6 KB |
+| `@moqtap/monitor-browser/draftNN/thin/worker` | one    | no              | 35.6–39.7 KB |
 
 When every connection lives in the worker, pair one of these with a page that
 imports no draft, as in [Compose your own](#compose-your-own). Like every

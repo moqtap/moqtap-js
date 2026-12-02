@@ -10,10 +10,9 @@
  * > data" is legitimate; a silent constant is not), so the first customer's
  * > traffic sets the real number instead of our arguing about it.
  *
- * Every hard-coded number in the design lives here as a key: the concurrent
- * transport cap, the flush schedule and byte threshold, the beacon cap, the
- * control-plane rate ceiling, the cadence trigger's multiple, and the dormant
- * ring — which nothing else sizes at all.
+ * Every hard-coded number in the design lives here as a key: the flush
+ * schedule and byte threshold, the beacon cap, the cadence trigger's
+ * multiple, and the dormant ring — which nothing else sizes at all.
  *
  * **`DEFAULT_PROVENANCE` is not decoration.** A default with no provenance is
  * indistinguishable from a measured one, and the whole point of the rule is
@@ -89,8 +88,6 @@ export function playerStall(v: unknown): PlayerStall | undefined {
 /* ── limits ──────────────────────────────────────────────────────────────── */
 
 export const DEFAULT_LIMITS: Limits = /*#__PURE__*/ Object.freeze({
-  maxConcurrentTransports: 8,
-  controlRatePerSec: 5000,
   dormantRingBytes: 1024 * 1024,
   maxHeaderSlackBytes: 4096,
   linkTimeoutMs: 5_000,
@@ -114,7 +111,7 @@ export const UPLOAD_PROVENANCE: { readonly [K in keyof UploadConfig]: string } =
     intervalMs:
       'Paired with byteThreshold, whichever comes first. Sets the "a crash loses at most 60 seconds" claim.',
     byteThreshold:
-      'Flush every 32 KB accumulated, or every intervalMs, whichever comes first. While detail is raised the 32 KB is counted compressed: the buffer is gzipped in pieces as it fills, and an upload is sealed once its pieces come to 32 KB, holding at most 64 times byteThreshold (2 MB) uncompressed. Each upload is one request whatever its size, and object headers compress many times over, so at raised detail the compressed size is what seals them. What is not yet sealed stays under 32 KB compressed and under a threshold uncompressed, so a page that goes sends it in one 64 KB beacon.',
+      'Flush every 32 KB accumulated, or every intervalMs, whichever comes first. The 32 KB is counted compressed where CompressionStream exists and the build carries escalation: the buffer is gzipped in pieces as it fills, and an upload is sealed once its pieces come to 32 KB, holding at most 64 times byteThreshold (2 MB) uncompressed and never more than the 96 KB ingest takes. Each upload is one request whatever its size, and records compress many times over (control messages about 16 times, object headers about 40), so the compressed size is what seals them. What is not yet sealed stays under 32 KB compressed and under a threshold uncompressed, so a page that goes sends it in one 64 KB beacon.',
     earlyFlushesMs:
       'Front-loaded at ready and +45 s. The ready seal carries setup and the handshake, so a session that dies during establishment is not lost; +45 s brings the first rollups in before the steady interval. One early seal rather than several, because a steady session carries little new information per interval.',
     maxAttempts:
@@ -146,10 +143,6 @@ export const METRICS_PROVENANCE: { readonly [K in keyof MetricsConfig]: string }
 /** One line per {@link Limits} key. */
 export const LIMIT_PROVENANCE: { readonly [K in keyof Limits]: string } =
   /*#__PURE__*/ Object.freeze({
-    maxConcurrentTransports:
-      'Real clients are genuinely bounded near 8, so the cap only ever fires on something wrong. Cumulative use is deliberately uncapped.',
-    controlRatePerSec:
-      'Guess in origin, but it is the number the overrun record quotes ("control-plane rate exceeded 5,000/s"), so the client and the record agree by construction.',
     dormantRingBytes:
       'Nothing else sizes the dormant ring. Guess, pending field data — 1 MB is a few seconds of a single 2 Mb/s track, and it is paid by every page that imports the package, keyed or not.',
     maxHeaderSlackBytes:
@@ -274,7 +267,7 @@ export const DEFAULT_PROVENANCE: { readonly [K in keyof ResolvedConfig]: string 
       'elevatedMinutes 60. The ceiling is denominated in elevated minutes; the number itself is a guess, pending field data.',
     upload: 'See UPLOAD_PROVENANCE — one line per key.',
     storage:
-      'quotaBytes 8 MB. Guess, pending field data — the observed backlog distribution sets the real number. Explicitly NOT derived from flightRecorder.depth.',
+      'quotaBytes 8 MB of memory for bodies waiting to upload. Guess, pending field data. Explicitly NOT derived from flightRecorder.depth.',
     privacy:
       'Masking defaults to ON. Not a guess and not pending field data — the default IS the decision, because a safe outcome that depends on having read the documentation is not a safe outcome. hashActorId defaults to off: the customer chooses what the id is, and a hash nobody asked for is one nobody can look a user up by.',
     limits: 'See LIMIT_PROVENANCE — one line per key.',

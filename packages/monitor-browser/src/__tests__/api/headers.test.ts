@@ -7,8 +7,8 @@
  * exactly what the dial says: `headers` carries no size, `headers+sizes` adds
  * it, and `headers+data` ships the same record, never a payload byte.
  *
- * `hdr` is droppable: when the buffer nears its cap, headers give way and the
- * records that explain them stay whole.
+ * `hdr` is never dropped: a burst that outruns the seal schedule is sealed at
+ * once rather than shed.
  */
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -340,11 +340,11 @@ describe('object headers carry the priority and subgroup their header states', (
   })
 })
 
-describe('object headers give way when the buffer nears its cap', () => {
-  it('drops headers and says so, and keeps the control plane and the counts whole', async () => {
+describe('object headers in a burst that outruns the seal schedule', () => {
+  it('are all kept, with the control plane and the counts', async () => {
     const { posts, impl } = recordingFetch()
-    // A small threshold puts the droppable gate at 6 KB; one arriving chunk of
-    // 600 objects writes far past it before the seal it triggers can run.
+    // A small threshold: one arriving chunk of 600 objects writes far past
+    // the buffer's 8 KB before the seal it schedules can run.
     const c = init(base({ upload: { byteThreshold: 1024 } }), { ...quiet, fetchImpl: impl })
     await settle()
     const peer = await connect()
@@ -361,13 +361,12 @@ describe('object headers give way when the buffer nears its cap', () => {
     await c.end()
 
     const { records, rawAfter } = await framesOf(posts)
-    const hdr = of(records, 'hdr')
-    expect(hdr.length).toBeGreaterThan(0)
-    expect(hdr.length).toBeLessThan(600)
+    expect(of(records, 'hdr')).toHaveLength(600)
     const end = of(records, 'end')[0] as EndRecord
-    expect(end.counters.sampledTypes).toContain('hdr')
+    expect(end.counters.sampledTypes).toEqual([])
+    expect(end.counters.chunksDropped).toBe(0)
     const last = of(records, 'batch').at(-1) as BatchRecord
-    expect(last.tail.pre_drop.records).toBeGreaterThanOrEqual(600 - hdr.length)
+    expect(last.tail.pre_drop.records).toBe(0)
     // The runs stay whole.
     const { runs } = await allFacts(posts.map((p) => p.body))
     expect(runs.reduce((n, r) => n + r.ids.length, 0)).toBe(600)

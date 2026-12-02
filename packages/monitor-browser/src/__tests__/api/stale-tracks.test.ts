@@ -54,11 +54,9 @@ function rig(): Rig {
       onTrigger: (e) => triggers.push(e),
       onConnReady() {},
       onConnClosed() {},
-      onOverrun() {},
       onPressure() {},
       onBytes() {},
       flush() {},
-      dumpRoom: () => Number.POSITIVE_INFINITY,
       onError: (err) => {
         throw err
       },

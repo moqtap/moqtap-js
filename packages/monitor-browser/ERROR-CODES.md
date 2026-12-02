@@ -102,7 +102,7 @@ A key under `flightRecorder.triggers` is not `gap`, `stall`, `cadence` or `playe
 
 ### `MQ1112` — unknown config key; ignored
 
-A top-level key on the config object is not one `CollectorConfig` accepts. It is ignored, and reported because a config typo is otherwise completely silent — `detial: 'headers'` type-checks against an excess-property check only at a literal call site, and not at all when the object arrives from JSON.
+A top-level key on the config object, or a key in `limits`, is not one `CollectorConfig` accepts. It is ignored, and reported because a config typo is otherwise completely silent — `detial: 'headers'` type-checks against an excess-property check only at a literal call site, and not at all when the object arrives from JSON.
 
 ### `MQ1113` — sessionId is not one ingest can store; a minted id is used **retired**
 

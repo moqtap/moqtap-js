@@ -70,7 +70,7 @@ export interface ChunkIndexEntry extends ChunkDestination {
   readonly instanceId: string
   readonly seq: number
   readonly createdWallMs: number
-  /** Byte length of the stored body — the quota is accounted on this. */
+  /** Byte length of the stored body. */
   readonly size: number
 }
 
@@ -135,7 +135,7 @@ const CHUNKS = 'chunks'
  *
  * IndexedDB has no projection: a cursor over `chunks` yields whole rows, payload
  * included, so reading the backlog's *sizes* by reading the backlog would pull
- * the entire quota — megabytes — into memory on every page load. Index rows are
+ * the entire backlog — megabytes — into memory on every page load. Index rows are
  * tens of bytes and are written in the same transaction as the body they
  * describe.
  */
@@ -443,19 +443,19 @@ interface StoredChunk {
 /**
  * The persisted copies of sealed bodies.
  *
- * Bounded by a byte quota with **FIFO eviction**. Never throws out of a write:
- * a storage failure degrades durability, and taking the page's telemetry down
- * to report it would be the worse trade.
+ * Bounded only by the browser's storage quota. A write the browser refuses
+ * for quota evicts the oldest copy and tries again, and each eviction is
+ * counted. Never throws out of a write: a storage failure degrades
+ * durability, and taking the page's telemetry down to report it would be the
+ * worse trade.
  */
 export class ChunkStore {
   private readonly _backend: ChunkBackend
-  private readonly _quota: number
   private readonly _onError: ((err: unknown) => void) | undefined
   private readonly _index = new Map<string, ChunkIndexEntry>()
   private readonly _holds = new Map<string, number>()
   private _bytes = 0
   private _evictedFifo = 0
-  private _refused = 0
   private _writeFailures = 0
   private readonly _stash: Storage | null
   private readonly _stashPrefix: string
@@ -465,13 +465,11 @@ export class ChunkStore {
 
   private constructor(
     backend: ChunkBackend,
-    quotaBytes: number,
     onError: ((err: unknown) => void) | undefined,
     stash: Storage | null,
     dbName: string,
   ) {
     this._backend = backend
-    this._quota = Math.max(0, quotaBytes)
     this._onError = onError
     this._stash = stash
     this._stashPrefix = dbName + STASH_INFIX
@@ -484,11 +482,7 @@ export class ChunkStore {
    * Never rejects. An IndexedDB that is missing, blocked, or refuses to open
    * yields a memory-backed store with `durable === false`.
    */
-  static async open(
-    dbName: string,
-    quotaBytes: number,
-    options?: ChunkStoreOptions,
-  ): Promise<ChunkStore> {
+  static async open(dbName: string, options?: ChunkStoreOptions): Promise<ChunkStore> {
     const onError = options?.onInternalError
     let backend = options?.backend
     if (backend === undefined) {
@@ -507,7 +501,6 @@ export class ChunkStore {
     }
     const store = new ChunkStore(
       backend ?? new MemoryBackend(),
-      quotaBytes,
       onError,
       options?.stash === undefined ? platformStash() : options.stash,
       dbName,
@@ -526,23 +519,13 @@ export class ChunkStore {
     return this._bytes
   }
 
-  /** The byte quota every copy shares. */
-  get quota(): number {
-    return this._quota
-  }
-
   get chunks(): number {
     return this._index.size
   }
 
-  /** Chunks evicted oldest-first to stay inside the quota. */
+  /** Copies evicted oldest-first because the browser refused a write for quota. */
   get evictedFifo(): number {
     return this._evictedFifo
-  }
-
-  /** Chunks refused outright because one body exceeded the whole quota. */
-  get refused(): number {
-    return this._refused
   }
 
   /** Writes the backend rejected. Durability lost; the chunk may still upload. */
@@ -556,24 +539,15 @@ export class ChunkStore {
   }
 
   /**
-   * Persist one already-keyed chunk, evicting oldest-first to stay inside the
-   * quota. Resolves `true` when the copy was written.
+   * Persist one already-keyed chunk. Resolves `true` when the copy was
+   * written.
    *
-   * Eviction is FIFO **across sessions**, because the quota is a property of the
-   * origin's storage and not of a session: one heavy session can crowd a quiet
-   * one out, and the eviction is counted.
+   * A write the browser refuses for quota evicts the oldest other copy, from
+   * any session, and is tried again, until it is written or nothing is left
+   * to evict.
    */
   async put(c: Chunk, dest: ChunkDestination): Promise<boolean> {
     const size = c.bytes.byteLength
-    if (size > this._quota) {
-      // Evicting the entire store still would not make room. Refuse the chunk
-      // rather than empty the backlog for something that cannot fit.
-      this._refused += 1
-      return false
-    }
-    const existing = this._index.get(c.idempotencyKey)
-    if (existing !== undefined) this._bytes -= existing.size
-    this._evictTo(this._quota - size, c.idempotencyKey)
     const entry: ChunkIndexEntry = {
       key: c.idempotencyKey,
       sessionId: c.sessionId,
@@ -584,16 +558,20 @@ export class ChunkStore {
       endpoint: dest.endpoint,
       keyHash: dest.keyHash,
     }
-    try {
-      await this._backend.put(entry, c)
-      this._index.set(entry.key, entry)
-      this._bytes += size
-      return true
-    } catch (err) {
-      if (existing !== undefined) this._index.delete(existing.key)
-      this._writeFailures += 1
-      this._onError?.(err)
-      return false
+    for (;;) {
+      try {
+        await this._backend.put(entry, c)
+        const existing = this._index.get(entry.key)
+        if (existing !== undefined) this._bytes -= existing.size
+        this._index.set(entry.key, entry)
+        this._bytes += size
+        return true
+      } catch (err) {
+        if (isQuotaError(err) && (await this._evictOldest(entry.key))) continue
+        this._writeFailures += 1
+        this._onError?.(err)
+        return false
+      }
     }
   }
 
@@ -636,8 +614,8 @@ export class ChunkStore {
    *
    * A row from a database version that recorded no destination matches every
    * destination. Walk the result and load one body at a time with
-   * {@link ChunkStore.get}: after a long offline stretch the backlog is the
-   * whole quota, and loading it at once would be one allocation of that size.
+   * {@link ChunkStore.get}: after a long offline stretch the backlog runs to
+   * megabytes, and loading it at once would be one allocation of that size.
    */
   backlog(dest: ChunkDestination): ChunkIndexEntry[] {
     return [...this._index.values()]
@@ -744,9 +722,6 @@ export class ChunkStore {
     } catch (err) {
       this._onError?.(err)
     }
-    // The quota may have been lowered since the last page load, so the backlog
-    // is trimmed on open rather than only on write.
-    this._evictTo(this._quota)
   }
 
   /**
@@ -823,20 +798,37 @@ export class ChunkStore {
     }
   }
 
-  /** FIFO: oldest `createdWallMs` first, ties broken by sequence. */
-  private _evictTo(target: number, keep?: string): void {
-    if (this._bytes <= target) return
-    const order = [...this._index.values()].sort(
-      (a, b) => a.createdWallMs - b.createdWallMs || a.seq - b.seq,
-    )
-    for (const e of order) {
-      if (this._bytes <= target) return
+  /**
+   * Evict the oldest copy other than `keep`: oldest `createdWallMs` first,
+   * ties broken by sequence. False when there is none.
+   */
+  private async _evictOldest(keep: string): Promise<boolean> {
+    let oldest: ChunkIndexEntry | undefined
+    for (const e of this._index.values()) {
       if (e.key === keep) continue
-      this._index.delete(e.key)
-      this._bytes -= e.size
-      this._evictedFifo += 1
-      this._unstash(e.key)
-      void this._backend.remove(e.key).catch((err: unknown) => this._onError?.(err))
+      if (
+        oldest === undefined ||
+        e.createdWallMs < oldest.createdWallMs ||
+        (e.createdWallMs === oldest.createdWallMs && e.seq < oldest.seq)
+      ) {
+        oldest = e
+      }
     }
+    if (oldest === undefined) return false
+    this._index.delete(oldest.key)
+    this._bytes -= oldest.size
+    this._evictedFifo += 1
+    this._unstash(oldest.key)
+    try {
+      await this._backend.remove(oldest.key)
+    } catch (err) {
+      this._onError?.(err)
+    }
+    return true
   }
+}
+
+/** The browser refused a write for its storage quota. */
+function isQuotaError(err: unknown): boolean {
+  return (err as { name?: unknown } | null)?.name === 'QuotaExceededError'
 }
